@@ -461,8 +461,13 @@ class ForumReposicionProceso(models.Model):
         # 2.505 operaciones chicas (13-10-2026). Así, cada solicitud arma una preparación y
         # un envío por sucursal y no se suma a las de otras (individualización con WIS,
         # decisión de Daryl, 02-11-2026).
+        # `wis_cola_retener`: las tandas siguientes pueden sumar líneas a estas mismas
+        # operaciones, así que no salen a WIS hasta que el proceso termina (`_liberar_envios_wis`).
+        # Producción, 05 al 24-11-2026: la cola las mandaba a mitad de armado y 1.213 pedidos
+        # llegaron a WIS sin 7.255 líneas.
         reglas.with_context(forum_reposicion_fondo=True, reposicion_tolerante=True,
                             stock_proceso_masivo=True, wis_encolar_envios=True,
+                            wis_cola_retener=True,
                             forum_grupo_solicitud_id=self.group_id.id,
                             ).action_replenish()
         self._registrar_operaciones(ultimo_move)
@@ -514,6 +519,7 @@ class ForumReposicionProceso(models.Model):
             return
         self._actualizar_contadores()
         self.write({'state': 'hecho', 'ended_at': fields.Datetime.now(), 'paso': False})
+        self._liberar_envios_wis()
         resumen = _("Terminado: %(rep)s repuestas, %(sin)s sin stock en origen, %(err)s con error, "
                     "%(omi)s omitidas, de %(tot)s.", rep=self.repuestas, sin=self.sin_stock,
                     err=self.errores, omi=self.omitidas, tot=self.total)
@@ -525,6 +531,24 @@ class ForumReposicionProceso(models.Model):
                 'sticky': bool(self.sin_stock or self.errores),
                 'type': 'warning' if (self.sin_stock or self.errores) else 'success',
             })
+
+    def _liberar_envios_wis(self):
+        """Suelta a WIS las operaciones del proceso, ya completas.
+
+        Sin depender de integracion_wis: en una base sin WIS no hay cola y no hay nada que
+        soltar. Además de las operaciones anotadas se buscan las del grupo del proceso, por
+        si alguna quedó sin anotar."""
+        if 'wis.picking.cola' not in self.env:
+            return
+        pickings = self.picking_ids
+        grupos = self.group_id
+        if grupos:
+            pickings |= self.env['stock.picking'].sudo().search([('group_id', 'in', grupos.ids)])
+        if pickings:
+            liberadas = self.env['wis.picking.cola'].sudo()._liberar(pickings)
+            if liberadas:
+                self._registrar(_("%s operación(es) liberadas para enviar a WIS.")
+                                % len(liberadas))
 
     def _registrar(self, texto):
         for proceso in self:
@@ -556,6 +580,9 @@ class ForumReposicionProceso(models.Model):
         activos.write({'state': 'cancelado', 'ended_at': fields.Datetime.now(), 'paso': False})
         activos._registrar(_("Cancelado por %s. Lo ya repuesto queda; lo pendiente no se repone.")
                            % self.env.user.name)
+        # Lo ya repuesto también tiene que llegar a WIS.
+        for proceso in activos:
+            proceso._liberar_envios_wis()
         return True
 
     def action_reanudar(self):

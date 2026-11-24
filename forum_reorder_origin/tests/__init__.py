@@ -3,3 +3,4 @@ from . import test_reposicion_tolerante
 from . import test_reposicion_proceso
 from . import test_demanda_efectiva_sincronizada
 from . import test_grupo_por_solicitud
+from . import test_reposicion_wis
