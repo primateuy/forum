@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="view_account_journal_form_name_format" model="ir.ui.view">
+        <field name="name">account.journal.form.forum.name.format</field>
+        <field name="model">account.journal</field>
+        <field name="inherit_id" ref="account.view_account_journal_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//page[@name='advanced_settings']/group" position="inside">
+                <group string="Formato del numero de asiento" name="forum_name_format"
+                       groups="account.group_account_manager">
+                    <div class="text-muted" colspan="2">
+                        Dejar vacio para no validar nada. Sirve para que un asiento
+                        cargado a mano con el numero tipeado no se lleve puesta la
+                        numeracion del diario.
+                    </div>
+                    <field name="forum_move_name_regex" placeholder="^POSS/\d{4}/\d{2}/\d{5}$"/>
+                    <field name="forum_move_name_date_from"
+                           invisible="not forum_move_name_regex"/>
+                    <field name="forum_move_name_example" placeholder="POSS/2026/12/00001"
+                           invisible="not forum_move_name_regex"/>
+                </group>
+            </xpath>
+        </field>
+    </record>
+
+</odoo>
