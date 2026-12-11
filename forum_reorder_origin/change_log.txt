@@ -78,6 +78,37 @@ El cálculo recorre todas las reglas candidatas sin filtrar por compañía (es u
 para toda la base). El recorte se hace al leer, con una ir.rule sobre company_id, que sale
 del almacén origen del renglón.
 
+## Los cinco criterios reparten lo MISMO; lo que cambia es a quién le toca
+
+Medido el 11/12 por el camino real del wizard, sobre el caso del Perfume Forum Euphoria
+(36 reglas piden 1.456, hay 615 en CENTRO LOGISTICO, múltiplo 16):
+
+    criterio                        reparte  completas  parciales  en cero
+    Proporcional a la demanda           608          7         12       17
+    Por demanda (mayor primero)         608         11          0       25
+    Por prioridad de almacén            608         15          0       21
+    Igualitaria                         608          6         30        0
+    Por rotación de producto            608         15          0       21
+
+Los cinco asignan 608 de 615: las 7 que sobran no llegan a un múltiplo. La elección no es
+"cuánto stock se aprovecha" sino "qué forma tiene el reparto": pocas sucursales servidas
+enteras (secuenciales) o muchas servidas a medias (igualitaria, proporcional).
+
+## «Por rotación de producto» hoy NO ordena por rotación
+
+ads_qty vale 0 en las 1.028.372 reglas de la base de validación. El mixin detecta que ningún
+candidato trae rotación y cae a _sort_by_priority, así que por_rotacion da exactamente el
+mismo resultado que por_prioridad_almacen (idéntico en la tabla de arriba, y no por azar).
+
+La causa está en setu_advance_reordering: ads_qty se llena sólo por un
+@api.onchange('average_sale_calculation_base'), o sea abriendo cada regla en el formulario y
+eligiendo a mano la base de cálculo. No hay cron ni compute que lo mantenga, y con un millón
+de reglas eso no es practicable sin una acción masiva.
+
+No se tocó: es una decisión funcional (qué período de venta promedio usar) y excede este
+cambio. Mientras tanto, para priorizar de verdad hay que usar «Por prioridad de almacén» y
+elegir los almacenes en el wizard, que es explícito.
+
 ## Dato roto que la pantalla dejó a la vista (no se corrigió: es dato, no código)
 
 Al probar sobre la base de validación aparecieron 19 reglas con qty_to_order de entre 3 mil
