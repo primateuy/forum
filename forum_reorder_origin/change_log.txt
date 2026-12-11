@@ -96,18 +96,21 @@ listados como «sin stock» en el resumen final.
 ## Los cinco criterios reparten lo MISMO; lo que cambia es a quién le toca
 
 Medido el 11/12 por el camino real del wizard, sobre el caso del Perfume Forum Euphoria
-(36 reglas piden 1.456, hay 615 en CENTRO LOGISTICO, múltiplo 16):
+(39 reglas piden 1.648, hay 615 en CENTRO LOGISTICO, múltiplo 16):
 
-    criterio                        reparte  completas  parciales  en cero
-    Proporcional a la demanda           608          7         12       17
-    Por demanda (mayor primero)         608         11          0       25
-    Por prioridad de almacén            608         15          0       21
-    Igualitaria                         608          6         30        0
-    Por rotación de producto            608         15          0       21
+    criterio                        reparte  completas  a medias  en cero
+    Proporcional a la demanda           608          5        15       19
+    Por demanda (mayor primero)         608          9         0       30
+    Por prioridad de almacén            608         15         1       23
+    Igualitaria                         608          6        32        1
+    Por rotación de producto            608         15         1       23
 
 Los cinco asignan 608 de 615: las 7 que sobran no llegan a un múltiplo. La elección no es
 "cuánto stock se aprovecha" sino "qué forma tiene el reparto": pocas sucursales servidas
 enteras (secuenciales) o muchas servidas a medias (igualitaria, proporcional).
+
+Reproducible: scripts/medir_criterios.py en «Claude outputs/instructivo-reposicion-criterios»
+mide los cinco sobre el estado que deja action_restore_original_demand, con rollback.
 
 ## «Por rotación de producto» hoy NO ordena por rotación
 
