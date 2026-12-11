@@ -29,6 +29,9 @@
                 <field name="origin_qty_forecast" optional="hide" readonly="1"/>
                 <field name="origin_qty_shortfall" optional="show" readonly="1"
                        sum="Faltante total en origen"/>
+                <field name="origin_shortfall_kind" optional="show" readonly="1" widget="badge"
+                       decoration-danger="origin_shortfall_kind == 'sin_stock'"
+                       decoration-warning="origin_shortfall_kind == 'parcial'"/>
                 <field name="forum_demand_original" optional="hide" readonly="1"/>
                 <field name="forum_distribution_strategy" optional="show" readonly="1"/>
                 <field name="forum_distribution_date" optional="hide" readonly="1"/>
@@ -113,7 +116,22 @@
                         domain="[('origin_stock_warning', '=', False), ('qty_to_order', '&gt;', 0), ('origin_warehouse_id', '!=', False)]"/>
                 <filter string="Reglas NO cumplibles (stock insuficiente en origen)"
                         name="filter_unfulfillable"
-                        domain="[('origin_stock_warning', '=', True)]"/>
+                        domain="[('origin_stock_warning', '=', True)]"
+                        help="Todas las reglas cuyo grupo no entra en el stock del origen,
+                              sin distinguir el motivo: es la suma de los dos filtros de
+                              abajo."/>
+                <filter string="Sin stock en origen (no hay nada que repartir)"
+                        name="filter_sin_stock_origen"
+                        domain="[('origin_shortfall_kind', '=', 'sin_stock')]"
+                        help="El almacén origen está en cero. Ningún criterio de distribución
+                              puede asignar unidades que no existen: hay que reponer el
+                              origen."/>
+                <filter string="Alcanza sólo para algunas (reparto posible)"
+                        name="filter_parcial_origen"
+                        domain="[('origin_shortfall_kind', '=', 'parcial')]"
+                        help="Hay stock en el origen, pero no para todas las reglas que
+                              compiten por él. Es el caso que resuelve el criterio de
+                              distribución."/>
                 <filter string="Con un criterio de reparto aplicado"
                         name="filter_distribution_applied"
                         domain="[('forum_demand_original', '&gt;', 0)]"

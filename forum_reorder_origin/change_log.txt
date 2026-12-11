@@ -11,6 +11,92 @@ Versiones de referencia (22/08/2026):
                                               stock.warehouse.orderpoint con ads_qty)
 
 
+17.0.2.8.0 — el faltante, visto por grupo y separado por motivo (11/12/2026)
+----------------------------------------------------------------------------
+
+Pedido de Diego: "quiero tener algún lugar donde pueda ver las 10 juntas como reglas cuyo
+stock en origen no alcanza para cumplirlas todas", y la observación de que en el filtro de
+no cumplibles conviven las que no tienen NADA en origen con las que tienen algo.
+
+## Lo que ya estaba bien
+
+El filtro "Reglas NO cumplibles" ya marcaba el grupo entero desde la 17.0.2.0.0: si la suma
+de (producto, almacén origen) no entra en el disponible, se marcan TODAS sus reglas. No hay
+una regla elegida como "la que no se cumple" — cuál queda afuera depende del criterio de
+reparto, y eso recién se sabe al aplicarlo. Verificado contra la base de validación con el
+caso del screenshot: Perfume Forum Euphoria, 36 reglas, 36 marcadas, 0 cumplibles.
+
+## El problema real: el conflicto es uno y se leía en 36 filas
+
+La lista muestra el conflicto repartido en tantas filas como sucursales lo pidan. Para saber
+que faltan 841 unidades había que sumar a mano.
+
+Modelo nuevo forum.reorder.shortfall.group: un renglón por (producto, almacén origen), con
+cuántas reglas compiten, lo que piden entre todas, lo disponible, el faltante y la cobertura.
+Desde cada renglón se abren las N reglas del conflicto, o se reparte el stock.
+
+Es una FOTO, por la misma razón que la columna de faltante de la regla: el disponible es
+free_qty con contexto de almacén, que no es una columna de la base y que ninguna dependencia
+de Odoo puede seguir. Se refresca con "Recalcular Faltante en Origen" — que ahora rehace las
+dos vistas de la misma foto en una sola pasada, para que no puedan contradecirse — o con
+"Actualizar faltantes" desde la propia pantalla.
+
+El refresco borra y recrea en vez de actualizar renglón por renglón: el agrupador ya devuelve
+el estado final de los ~31 mil grupos en una pasada, y comparar cada uno contra lo guardado
+costaría más que rehacerlos. Nadie referencia la tabla, así que no hay ids que preservar.
+
+## Los tres estados: el motivo del faltante cambia qué hay que hacer
+
+Medido sobre la base de validación (31.115 grupos candidatos):
+
+    Cubiertos (hay stock para todas)      2.172 grupos     33.420 reglas
+    Origen en CERO                       22.205 grupos    563.974 reglas
+    Parcial (hay algo, no alcanza)        6.738 grupos    192.568 reglas
+
+El 75 % de las reglas "no cumplibles" lo son porque el origen está en cero: ahí ningún
+criterio de distribución puede asignar unidades que no existen, y el botón "Distribuir Stock
+Insuficiente" no tiene nada que hacer. Mezclarlas con las parciales volvía el filtro
+inservible — 756.542 reglas en una sola lista.
+
+Campo nuevo origin_shortfall_kind en la regla ('sin_stock' / 'parcial'), con dos filtros
+propios en el buscador. El filtro "NO cumplibles" se mantiene, es la unión de los dos: hay
+favoritos guardados que lo usan.
+
+El campo sale de la MISMA agrupación que origin_stock_warning y se resuelve en el mismo
+compute: calcularlos por separado recorrería dos veces las ~790 mil reglas candidatas al
+pintar la lista. La caché por transacción pasó de guardar un frozenset de ids a un dict
+{id: motivo}, y _origin_unfulfillable_ids_todas quedó como las claves de ese dict.
+
+## Botón Distribuir: sólo donde hay algo que repartir
+
+action_distribuir rechaza los grupos sin stock y los cubiertos con un UserError que explica
+qué hacer en cada caso, en vez de abrir un wizard que no podría asignar nada.
+
+## Multicompañía
+
+El cálculo recorre todas las reglas candidatas sin filtrar por compañía (es una pasada sola
+para toda la base). El recorte se hace al leer, con una ir.rule sobre company_id, que sale
+del almacén origen del renglón.
+
+## Dato roto que la pantalla dejó a la vista (no se corrigió: es dato, no código)
+
+Al probar sobre la base de validación aparecieron 19 reglas con qty_to_order de entre 3 mil
+millones y 18 billones de unidades. Los valores son códigos de barras de productos cargados
+en el campo de cantidad (p. ej. la regla de PANDO 2 pide 5.765.005.098.800, y 5765005098800
+tiene la forma de los códigos de la familia 57650...). Cuatro son de almacenes z_ y quince de
+sucursales reales; casi todas del producto 3006500100200000 (Bolsa Mediana Forum - TNT).
+
+Distorsionan el faltante total de la pantalla y el reparto proporcional de ese grupo. No se
+tocaron: hay que decidir si se corrigen a mano o si hay un import que las está escribiendo.
+
+## Lo que no cambió
+
+- El criterio de agrupación, el motor de reparto y el flujo de "repartir y ordenar" de la
+  17.0.2.7.0.
+- El filtro "Reglas NO cumplibles" y los favoritos que lo usan.
+- La reposición en segundo plano.
+
+
 17.0.2.0.0 — corrección de agrupación, faltante totalizable y wizard de distribución
 ------------------------------------------------------------------------------------
 

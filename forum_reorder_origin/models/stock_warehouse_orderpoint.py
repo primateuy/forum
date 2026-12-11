@@ -22,7 +22,9 @@ _logger = logging.getLogger(__name__)
 # ventana.
 _REPORTE_ULTIMO = {}
 
-# Clave de la caché por transacción del conjunto de reglas no cumplibles.
+# Clave de la caché por transacción del conjunto de reglas no cumplibles. Guarda un dict
+# {id de regla: 'sin_stock' | 'parcial'}: las dos clases salen de la misma agrupación, así que
+# calcularlas por separado sería recorrer dos veces las ~790 mil reglas candidatas.
 CACHE_NO_CUMPLIBLES = 'forum_reorder_origin.no_cumplibles'
 
 
@@ -54,6 +56,18 @@ class StockWarehouseOrderpoint(models.Model):
         string='Alerta Stock Origen',
         compute='_compute_origin_stock_warning',
         search='_search_origin_stock_warning',
+    )
+    origin_shortfall_kind = fields.Selection(
+        [('sin_stock', 'Sin stock en origen'),
+         ('parcial', 'Alcanza sólo para algunas')],
+        string='Motivo del faltante',
+        compute='_compute_origin_stock_warning',
+        search='_search_origin_shortfall_kind',
+        help='Por qué el grupo de esta regla no se puede cumplir.\n'
+             'Sin stock: el almacén origen está en cero. No hay nada para repartir y ningún '
+             'criterio de distribución cambia el resultado: hay que reponer el origen.\n'
+             'Alcanza sólo para algunas: hay stock, pero no para todas las reglas que '
+             'compiten por él. Es el caso que resuelve el criterio de distribución.',
     )
     origin_qty_shortfall = fields.Float(
         string='[Origen] Faltante',
@@ -429,8 +443,8 @@ class StockWarehouseOrderpoint(models.Model):
         }
 
     @api.model
-    def _origin_unfulfillable_ids_todas(self):
-        """Las no cumplibles de TODAS las candidatas, calculadas una vez por transacción.
+    def _origin_shortfall_kinds_todas(self):
+        """El motivo de TODAS las no cumplibles, calculado una vez por transacción.
 
         La lista filtrada por «cumplibles» pide el mismo dominio varias veces en una sola
         petición (búsqueda, conteo, agrupaciones) y cada vez reagrupaba las 125 mil reglas
@@ -439,8 +453,13 @@ class StockWarehouseOrderpoint(models.Model):
         """
         cache = self.env.cr.cache
         if CACHE_NO_CUMPLIBLES not in cache:
-            cache[CACHE_NO_CUMPLIBLES] = frozenset(self._origin_unfulfillable_ids())
+            cache[CACHE_NO_CUMPLIBLES] = self._origin_shortfall_kinds()
         return cache[CACHE_NO_CUMPLIBLES]
+
+    @api.model
+    def _origin_unfulfillable_ids_todas(self):
+        """Ídem _origin_shortfall_kinds_todas, sólo los ids."""
+        return frozenset(self._origin_shortfall_kinds_todas())
 
     @api.model
     def _limpiar_cache_no_cumplibles(self):
@@ -453,12 +472,29 @@ class StockWarehouseOrderpoint(models.Model):
         Si el grupo no alcanza, se marcan TODAS sus reglas: el faltante es del conjunto, no
         de una fila en particular.
         """
+        return set(self._origin_shortfall_kinds(restrict_to=restrict_to))
+
+    @api.model
+    def _origin_shortfall_kinds(self, restrict_to=None):
+        """Clasifica cada regla no cumplible según POR QUÉ no se cumple.
+
+        La diferencia es operativa, no cosmética: con el origen en cero no hay nada que
+        repartir y ningún criterio de distribución cambia el resultado — hay que reponer el
+        almacén origen. Con stock parcial, en cambio, el criterio decide qué sucursales se
+        sirven. Mezclarlas en un solo filtro deja al usuario eligiendo criterio sobre reglas
+        donde el criterio no puede hacer nada.
+
+        :return: dict {id de regla: 'sin_stock' | 'parcial'}. Las reglas cuyo grupo entra en
+            el stock disponible no aparecen.
+        """
         grupos = self._group_candidates_by_origin(restrict_to=restrict_to,
                                                   only_shortfall=True)
-        ids = set()
+        tipos = {}
         for datos in grupos.values():
-            ids.update(datos['orderpoints'].ids)
-        return ids
+            tipo = 'parcial' if (datos.get('available') or 0.0) > 0 else 'sin_stock'
+            for op_id in datos['orderpoints'].ids:
+                tipos[op_id] = tipo
+        return tipos
 
     @api.depends('origin_qty_available', 'qty_to_order', 'forum_demand_effective',
                  'origin_warehouse_id', 'product_id')
@@ -468,15 +504,20 @@ class StockWarehouseOrderpoint(models.Model):
         El compute mira registros hermanos fuera de self, así que el agrupador busca todos
         los candidatos y no solo los de self; los @api.depends alcanzan para disparar el
         recálculo, pero no para delimitar qué se lee.
+
+        Resuelve el aviso y el motivo juntos: salen de la misma clasificación, y calcularlos
+        en dos computes distintos agruparía dos veces las mismas reglas al pintar la lista.
         """
         if not self:
             return
         # Si la petición ya calculó el conjunto completo (el filtro de la lista), se reusa.
-        con_warning = self.env.cr.cache.get(CACHE_NO_CUMPLIBLES)
-        if con_warning is None:
-            con_warning = self._origin_unfulfillable_ids(restrict_to=self)
+        tipos = self.env.cr.cache.get(CACHE_NO_CUMPLIBLES)
+        if tipos is None:
+            tipos = self._origin_shortfall_kinds(restrict_to=self)
         for op in self:
-            op.origin_stock_warning = op.id in con_warning
+            tipo = tipos.get(op.id)
+            op.origin_stock_warning = bool(tipo)
+            op.origin_shortfall_kind = tipo or False
 
     def _search_origin_stock_warning(self, operator, value):
         """Filtro que usa exactamente el mismo criterio de agrupación que el campo."""
@@ -484,6 +525,22 @@ class StockWarehouseOrderpoint(models.Model):
         if operator == '=' and value:
             return [('id', 'in', list(con_warning))]
         return [('id', 'not in', list(con_warning))]
+
+    def _search_origin_shortfall_kind(self, operator, value):
+        """Filtro por motivo del faltante, sobre la misma clasificación que el campo."""
+        tipos = self._origin_shortfall_kinds_todas()
+        if operator not in ('=', '!=', 'in', 'not in'):
+            raise UserError(_('El motivo del faltante sólo se puede filtrar por igualdad.'))
+        buscados = value if isinstance(value, (list, tuple)) else [value]
+        # Buscar por "sin motivo" es pedir las reglas cumplibles: no están en el dict.
+        if not any(buscados):
+            ids = list(tipos)
+            negado = operator in ('=', 'in')
+            return [('id', 'not in', ids)] if negado else [('id', 'in', ids)]
+        ids = [op_id for op_id, tipo in tipos.items() if tipo in buscados]
+        if operator in ('=', 'in'):
+            return [('id', 'in', ids)]
+        return [('id', 'not in', ids)]
 
     @api.model
     def _prorratear_faltante(self, orderpoints, faltante_grupo, demanda_grupo,
@@ -582,12 +639,17 @@ class StockWarehouseOrderpoint(models.Model):
         reglas hermanas cuando se edita el qty_to_order de una sola.
         """
         candidatos = self._write_origin_qty_shortfall()
+        # Misma foto, dos vistas: la columna de cada regla y el resumen por grupo. Se
+        # refrescan juntas para que no puedan contradecirse en pantalla.
+        grupos = self.env['forum.reorder.shortfall.group']._forum_refrescar()
         return {
             'type': 'ir.actions.client',
             'tag': 'display_notification',
             'params': {
                 'title': _('Faltante recalculado'),
-                'message': _('Se recalculó el faltante en origen de %s reglas.') % len(candidatos),
+                'message': _('Se recalculó el faltante en origen de %(reglas)s reglas, '
+                             'agrupadas en %(grupos)s combinaciones de producto y almacén '
+                             'origen.') % {'reglas': len(candidatos), 'grupos': grupos},
                 'type': 'success',
                 'sticky': False,
             },

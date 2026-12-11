@@ -4,6 +4,8 @@ access_forum_reorder_distribution_wizard,forum.reorder.distribution.wizard,model
 access_forum_reorder_distribution_wizard_group,forum.reorder.distribution.wizard.group,model_forum_reorder_distribution_wizard_group,stock.group_stock_user,1,1,1,1
 access_forum_reorder_result_wizard,forum.reorder.result.wizard,model_forum_reorder_result_wizard,stock.group_stock_user,1,1,1,1
 access_forum_reorder_result_wizard_line,forum.reorder.result.wizard.line,model_forum_reorder_result_wizard_line,stock.group_stock_user,1,1,1,1
+access_forum_reorder_shortfall_group,forum.reorder.shortfall.group,model_forum_reorder_shortfall_group,stock.group_stock_user,1,0,0,0
+access_forum_reorder_shortfall_group_system,forum.reorder.shortfall.group system,model_forum_reorder_shortfall_group,base.group_system,1,1,1,1
 access_forum_reposicion_proceso_masiva,forum.reposicion.proceso,model_forum_reposicion_proceso,group_reposicion_masiva,1,1,1,0
 access_forum_reposicion_proceso_regla_masiva,forum.reposicion.proceso.regla,model_forum_reposicion_proceso_regla,group_reposicion_masiva,1,0,0,0
 access_forum_reposicion_proceso_system,forum.reposicion.proceso system,model_forum_reposicion_proceso,base.group_system,1,1,1,1
