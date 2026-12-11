@@ -783,7 +783,12 @@ class StockWarehouseOrderpoint(models.Model):
         Es la salida al stock insuficiente: el usuario elige cómo repartir lo que hay en el
         almacén origen y, en el mismo paso, se ordena el resultado. Las reglas llegan por
         `active_ids`, que es como el wizard arma los grupos con faltante.
+
+        Salvo que no haya NADA que repartir: ver _forum_aviso_sin_stock_en_origen.
         """
+        aviso = self._forum_aviso_sin_stock_en_origen()
+        if aviso:
+            return aviso
         action = self.env['ir.actions.actions']._for_xml_id(
             'forum_reorder_origin.action_forum_reorder_distribution')
         action['name'] = _('Stock insuficiente en origen: repartir y ordenar')
@@ -795,6 +800,58 @@ class StockWarehouseOrderpoint(models.Model):
             'forum_automatizar': automatizar,
         }
         return action
+
+    def _forum_aviso_sin_stock_en_origen(self):
+        """Avisa, en vez de abrir el criterio, cuando no hay NADA que repartir.
+
+        Elegir un criterio de distribución sobre un origen en cero es pedirle al usuario que
+        decida cómo repartir cero unidades: el wizard se abre igual, reparte cero, y el
+        resumen final dice que no se ordenó nada. Son tres clics para llegar a una respuesta
+        que se sabía desde el principio, y lo que hay que hacer —reponer el almacén origen—
+        no aparece por ningún lado.
+
+        Sólo corta cuando TODOS los grupos del pedido están en cero. Si hay aunque sea uno
+        con stock parcial, el criterio sí tiene sentido y el wizard se abre: los grupos sin
+        stock salen listados como «sin stock» en el resumen final.
+
+        :return: la notificación, o False si hay algo para repartir.
+        """
+        grupos = self._group_candidates_by_origin(restrict_to=self, only_shortfall=True)
+        if not grupos or any((d.get('available') or 0.0) > 0 for d in grupos.values()):
+            return False
+
+        # Qué reponer y dónde: es la única acción posible, así que va en el mensaje.
+        por_almacen = {}
+        for (product_id, warehouse_id), datos in grupos.items():
+            por_almacen.setdefault(warehouse_id, []).append((product_id, datos['demand']))
+        partes = []
+        for warehouse_id, items in por_almacen.items():
+            almacen = self.env['stock.warehouse'].browse(warehouse_id)
+            if len(items) == 1:
+                producto = self.env['product.product'].browse(items[0][0])
+                partes.append(_('%(producto)s en %(almacen)s (hacen falta %(cantidad)s)') % {
+                    'producto': producto.display_name,
+                    'almacen': almacen.display_name,
+                    'cantidad': int(items[0][1]) if items[0][1] == int(items[0][1]) else items[0][1],
+                })
+            else:
+                partes.append(_('%(productos)s productos en %(almacen)s') % {
+                    'productos': len(items), 'almacen': almacen.display_name})
+        reglas = sum(len(d['orderpoints']) for d in grupos.values())
+        return {
+            'type': 'ir.actions.client',
+            'tag': 'display_notification',
+            'params': {
+                'title': _('No hay stock en el almacén origen'),
+                'message': _(
+                    'Ninguna de las %(reglas)s reglas se puede abastecer: el origen está en '
+                    'cero. No hay nada para repartir, así que no tiene sentido elegir un '
+                    'criterio de distribución.\n\nHay que reponer primero: %(detalle)s.'
+                ) % {'reglas': reglas, 'detalle': '; '.join(partes)},
+                'type': 'warning',
+                'sticky': True,
+            },
+        }
 
     def _forum_reponer_capturando(self, force_to_max=False, con_operaciones=False):
         """Repone en modo tolerante y devuelve (respuesta del core, errores, operaciones).

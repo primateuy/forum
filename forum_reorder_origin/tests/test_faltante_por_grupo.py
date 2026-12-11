@@ -171,3 +171,30 @@ class TestFaltantePorGrupo(TransactionCase):
         self.env['stock.warehouse.orderpoint'].action_recompute_origin_shortfall()
         self.assertTrue(self._grupo(self.parcial))
         self.assertEqual(self._grupo(self.parcial).shortfall_qty, 5)
+
+    # ------------------------------------------------------------------ ordenar sin stock
+
+    def test_ordenar_con_el_origen_en_cero_avisa_en_vez_de_pedir_criterio(self):
+        """Elegir cómo repartir cero unidades es hacer tres clics para no llegar a nada."""
+        reglas = self.reglas.filtered(lambda o: o.product_id == self.en_cero)
+        res = reglas.action_replenish()
+        self.assertEqual(res.get('tag'), 'display_notification')
+        params = res['params']
+        self.assertEqual(params['type'], 'warning')
+        self.assertTrue(params['sticky'], "hay que poder leerlo con calma")
+        # Dice qué reponer y dónde, que es la única acción posible.
+        self.assertIn(self.en_cero.display_name, params['message'])
+        self.assertIn(self.central.display_name, params['message'])
+        self.assertIn('2', params['message'], "cuántas reglas quedaron sin abastecer")
+        self.assertFalse(self._moves(self.en_cero), "no se ordenó nada")
+
+    def test_si_algo_se_puede_repartir_sigue_abriendo_el_criterio(self):
+        """El aviso sólo corta cuando NO hay nada que repartir en ningún grupo."""
+        mixtas = self.reglas.filtered(
+            lambda o: o.product_id in (self.en_cero | self.parcial))
+        res = mixtas.action_replenish()
+        self.assertEqual(res.get('res_model'), 'forum.reorder.distribution.wizard',
+                         "con un grupo parcial en el pedido, el criterio sí sirve")
+
+    def _moves(self, producto):
+        return self.env['stock.move'].search([('product_id', '=', producto.id)])

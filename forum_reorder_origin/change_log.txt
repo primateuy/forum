@@ -78,6 +78,21 @@ El cálculo recorre todas las reglas candidatas sin filtrar por compañía (es u
 para toda la base). El recorte se hace al leer, con una ir.rule sobre company_id, que sale
 del almacén origen del renglón.
 
+## Sin stock en origen: avisar, en vez de pedir un criterio para repartir cero
+
+Detectado al documentar el flujo. Con el origen en cero, «Ordenar» abría igual el wizard de
+criterio: el usuario elegía cómo repartir cero unidades, el motor asignaba cero a todos y el
+resumen final decía que no se ordenó nada. Tres pasos para llegar a una respuesta que se
+sabía desde el principio, y sin decir en ningún lado lo único accionable: reponer el origen.
+
+Ahora _forum_accion_distribuir_y_ordenar consulta antes a _forum_aviso_sin_stock_en_origen,
+que devuelve una notificación fija (sticky) con el producto, el almacén y la cantidad que
+hace falta, y no abre el wizard.
+
+Sólo corta cuando TODOS los grupos del pedido están en cero. Con un grupo parcial en la
+selección el criterio sí sirve y el wizard se abre como siempre; los grupos sin stock salen
+listados como «sin stock» en el resumen final.
+
 ## Los cinco criterios reparten lo MISMO; lo que cambia es a quién le toca
 
 Medido el 11/12 por el camino real del wizard, sobre el caso del Perfume Forum Euphoria
