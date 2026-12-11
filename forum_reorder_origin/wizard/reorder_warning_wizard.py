@@ -18,11 +18,16 @@ class ForumReorderWarningWizard(models.TransientModel):
     has_unfulfillable = fields.Boolean(default=True)
 
     def action_force_replenish(self):
-        """Fuerza el reabastecimiento ignorando la validación de origen."""
+        """Fuerza el reabastecimiento ignorando el control de stock en origen.
+
+        El bypass es el contexto, no un `super()`: saltear la clase del módulo dejaba afuera
+        el control pero también el reabastecimiento tolerante y el proceso en segundo plano,
+        y encima volvía a entrar al override —con lo que el control se evaluaba igual y el
+        botón no forzaba nada (11-12-2026)—.
+        """
         if self.orderpoint_ids:
-            return super(
-                type(self.orderpoint_ids), self.orderpoint_ids
-            ).action_replenish()
+            return self.orderpoint_ids.with_context(
+                forum_omitir_control_origen=True).action_replenish()
         return {'type': 'ir.actions.act_window_close'}
 
     def action_cancel(self):

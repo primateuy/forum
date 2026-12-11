@@ -553,3 +553,71 @@ que ordenarlas de nuevo a mano.
 
 Va junto con integracion_wis 0.9.7: un movimiento nuevo ya no se suma a una operación que WIS
 ya tiene (abre una nueva), que era además la que más chocaba con la cola.
+
+
+17.0.2.7.0 — stock insuficiente: repartir y ordenar, en vez de cortar (11/12/2026)
+-----------------------------------------------------------------------------------
+
+Pedido de Diego: «en vez de dar ese aviso que me diga qué reglas va a mandar y cuáles no por
+falta de disponibilidad, y que las mande igual».
+
+El control de stock en origen levantaba un UserError con el detalle de las reglas que no
+entraban y **no ordenaba nada**. El caso que lo disparó: Perfume Forum Euphoria, 11 sucursales
+pidiendo 672 sobre 615 disponibles en CENTRO LOGISTICO. Por 57 unidades de faltante no salía
+ni una de las 11, ni las reglas de otros productos que sí tenían stock en la misma selección.
+
+Ahora «Ordenar» (y «Automatizar») devuelven el wizard de criterio de distribución —el mismo
+del botón «Distribuir Stock Insuficiente»— en modo «repartir y ordenar»:
+
+- se elige el criterio (proporcional, mayor demanda, prioridad de almacén, igualitaria,
+  rotación) y el botón **«Distribuir y Ordenar»** reparte y ordena en un solo paso;
+- se ordena lo que quedó con cantidad: enteras y a medias. El motor de reparto nunca baja del
+  múltiplo de distribución del producto, así que una regla incompleta igual sale por una
+  cantidad que la sucursal puede recibir;
+- las reglas del grupo que no entran quedan **sin ordenar** y vuelven a su demanda original.
+  Si se las dejara en cero, el `action_replenish` del core las borra (son manuales y creadas
+  por OdooBot) y la sucursal perdería la regla;
+- las reglas de grupos que sí alcanzaban se ordenan igual, que es lo que antes frenaba el
+  error;
+- al terminar se abre el **resumen**: una línea por regla con lo que pedía, lo que se ordenó
+  y lo que quedó sin pedir, clasificadas en completa / incompleta / sin stock / con error, y
+  botones para abrir las reglas sin cumplir y las operaciones generadas.
+
+Detalles de implementación:
+
+- `_raise_origin_stock_error` desaparece; el control sigue siendo `_check_origin_stock`, que
+  no cambió. El bypass para ordenar después del reparto es el contexto
+  `forum_omitir_control_origen`.
+- El wizard reparte sobre el GRUPO entero (todas las reglas que compiten por el mismo stock,
+  estén seleccionadas o no), pero ordena sólo lo que el usuario seleccionó. A las ajenas se
+  les devuelve la demanda original: participan del reparto para que el criterio sea justo,
+  pero no quedan con el recorte escrito.
+- A las que el abastecimiento rechaza (sin ruta, por ejemplo) también se les devuelve la
+  demanda: no se generó ningún movimiento para ellas.
+- `default_get` y el reparto ahora agrupan con `restrict_to`, en vez de recorrer las ~126k
+  reglas candidatas de la base: el wizard pasó a abrirse desde «Ordenar», no sólo a pedido.
+- Al forzar el máximo, el ajuste al máximo se escribe antes de abrir el wizard: si se cancela,
+  las cantidades quedan ajustadas (antes el UserError revertía todo).
+
+Dos cosas que aparecieron al probarlo:
+
+- **«Forzar Reabastecimiento» no forzaba nada.** El wizard de aviso llamaba a
+  `super(type(orderpoints), orderpoints).action_replenish()` y eso vuelve a entrar al
+  override del módulo (la clase del registry está ANTES de la del addon en el MRO): el
+  control se evaluaba igual y el botón no ordenaba. Ahora el bypass es el contexto
+  `forum_omitir_control_origen`, que además conserva el reabastecimiento tolerante.
+- **El «Ordenar» del core cerraba el diálogo recién abierto.** Después de `doAction` hace
+  `doAction('stock.action_replenishment', {stackPosition: 'replaceCurrentAction'})`, y
+  ejecutar una acción principal dispara `dialog.closeAll()` (web/action_service.js:873). El
+  patch del controller ya existía por la selección por dominio; ahora, cuando la respuesta es
+  un diálogo, la lista se recarga recién al cerrarlo (`onClose`).
+
+Lo que NO cambió (decisión de Diego, 11-12-2026):
+
+- La reposición en segundo plano (más de 200 reglas) sigue salteando las reglas sin stock en
+  origen y listándolas en el proceso, como está desde el 13/10. No pasa por el criterio de
+  distribución.
+- El botón «Verificar Stock Origen» y su «Forzar Reabastecimiento» siguen igual, para el caso
+  de que la reposición venga por compra automática o por otro local.
+
+Al desplegar: `-u forum_reorder_origin` (modelos, vistas y el wizard de resumen nuevo).

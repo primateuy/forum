@@ -670,7 +670,13 @@ class StockWarehouseOrderpoint(models.Model):
         }
 
     def action_replenish(self, force_to_max=False):
-        """Override para validar stock en origen antes de reabastecer.
+        """Override para repartir el stock del origen cuando no alcanza, en vez de cortar.
+
+        Si alguna regla compite por un stock que no da, NO se aborta el lote: se abre el
+        wizard de distribución para elegir el criterio de reparto y ordenar lo que haya
+        (decisión de Diego, 11-12-2026). Antes se levantaba un UserError con el detalle y
+        no se ordenaba nada, ni siquiera las reglas que sí tenían stock: con 11 reglas
+        pidiendo 672 sobre 615 disponibles no salía ni una.
 
         Con más de una regla seleccionada, el reabastecimiento es TOLERANTE: una regla sin ruta
         (o con cualquier otro error de abastecimiento) no tira abajo las demás. El core ya sabe
@@ -694,27 +700,115 @@ class StockWarehouseOrderpoint(models.Model):
             # Antes del control: si no, se controla la cantidad actual y después el core la
             # sube al máximo sin volver a mirar el origen.
             self._forum_ajustar_al_maximo()
-        unfulfillable = self._check_origin_stock()
-        if unfulfillable:
-            self._raise_origin_stock_error(unfulfillable)
+        if not self.env.context.get('forum_omitir_control_origen') \
+                and self._check_origin_stock():
+            return self._forum_accion_distribuir_y_ordenar()
         if len(self) <= 1:
             res = super().action_replenish(force_to_max=force_to_max)
         else:
-            errores = self.env.cr.cache.setdefault('forum_reposicion_errores', [])
-            del errores[:]
-            res = super(StockWarehouseOrderpoint, self.with_context(
-                reposicion_tolerante=True,
-                stock_proceso_masivo=True,
-                wis_encolar_envios=True,
-            )).action_replenish(force_to_max=force_to_max)
+            res, errores, _ops = self._forum_reponer_capturando(force_to_max=force_to_max)
             if errores:
                 res = self._notificacion_reposicion_parcial(errores)
-            del errores[:]
         # Acá la decisión se efectivizó: el movimiento ya se generó, así que el ciclo de
         # distribución se cierra y la foto se descarta. exists() porque el action_replenish
         # del core borra las reglas manuales que quedan en cero.
         self.exists().forum_clear_distribution()
         return res
+
+    def _forum_accion_distribuir_y_ordenar(self, automatizar=False):
+        """Abre el wizard de criterio de distribución en modo «repartir y ordenar».
+
+        Es la salida al stock insuficiente: el usuario elige cómo repartir lo que hay en el
+        almacén origen y, en el mismo paso, se ordena el resultado. Las reglas llegan por
+        `active_ids`, que es como el wizard arma los grupos con faltante.
+        """
+        action = self.env['ir.actions.actions']._for_xml_id(
+            'forum_reorder_origin.action_forum_reorder_distribution')
+        action['name'] = _('Stock insuficiente en origen: repartir y ordenar')
+        action['context'] = {
+            'active_model': self._name,
+            'active_ids': self.ids,
+            'active_id': self.ids[0] if self.ids else False,
+            'forum_ordenar_tras_distribuir': True,
+            'forum_automatizar': automatizar,
+        }
+        return action
+
+    def _forum_reponer_capturando(self, force_to_max=False, con_operaciones=False):
+        """Repone en modo tolerante y devuelve (respuesta del core, errores, operaciones).
+
+        El modo tolerante es el del planificador (`raise_user_error=False`): una regla sin
+        ruta no tira abajo las demás, y los errores se juntan en el cache del cursor en vez
+        de levantarse. Acá se recogen para el aviso o para el resumen del reparto.
+        """
+        errores = self.env.cr.cache.setdefault('forum_reposicion_errores', [])
+        del errores[:]
+        ultimo_move = 0
+        if con_operaciones:
+            self.env.flush_all()
+            self.env.cr.execute('SELECT coalesce(max(id), 0) FROM stock_move')
+            ultimo_move = self.env.cr.fetchone()[0]
+        res = super(StockWarehouseOrderpoint, self.with_context(
+            reposicion_tolerante=True,
+            stock_proceso_masivo=True,
+            wis_encolar_envios=True,
+        )).action_replenish(force_to_max=force_to_max)
+        capturados = list(errores)
+        del errores[:]
+        operaciones = (self._forum_operaciones_creadas(ultimo_move) if con_operaciones
+                       else self.env['stock.picking'])
+        return res, capturados, operaciones
+
+    def _forum_operaciones_creadas(self, ultimo_move):
+        """Las operaciones que recibieron movimientos nuevos en esta transacción.
+
+        Por el movimiento y no por la regla: el core borra las reglas manuales que quedan en
+        cero después de ordenar y el vínculo se pierde (mismo criterio que el proceso en
+        segundo plano).
+        """
+        self.env.flush_all()
+        self.env.cr.execute("""
+            SELECT DISTINCT picking_id FROM stock_move
+             WHERE id > %s AND picking_id IS NOT NULL
+               AND create_date = (now() AT TIME ZONE 'UTC')""", [ultimo_move])
+        ids = [fila[0] for fila in self.env.cr.fetchall()]
+        return self.env['stock.picking'].browse(ids)
+
+    def forum_ordenar_parcial(self):
+        """Ordena estas reglas salteando el control de stock en origen.
+
+        Lo llama el wizard de distribución una vez repartido el stock: las cantidades ya
+        entran en el disponible, así que volver a controlarlas sólo abriría de nuevo el
+        mismo diálogo.
+
+        Lo que pide y lo que se ordena se fotografía ANTES de llamar al core, porque
+        después `qty_to_order` se recalcula y las reglas manuales que quedan en cero se
+        borran: el resumen no podría reconstruirlo.
+
+        :return: dict con 'pedido' {id: datos de la regla}, 'fallidas' {id: motivo} y
+            'pickings' (las operaciones generadas).
+        """
+        pedido = {
+            op.id: {
+                'orderpoint_id': op.id,
+                'product_id': op.product_id.id,
+                'warehouse_id': op.warehouse_id.id,
+                'location_id': op.location_id.id,
+                'origin_warehouse_id': op.origin_warehouse_id.id,
+                'qty_requested': op.forum_demand_effective,
+                'qty_ordered': op.qty_to_order,
+            }
+            for op in self
+        }
+        _res, errores, pickings = self._forum_reponer_capturando(con_operaciones=True)
+        fallidas = {}
+        for orderpoint, mensaje in errores:
+            if orderpoint:
+                fallidas[orderpoint.id] = (mensaje or '').strip().splitlines()[0][:500]
+        # El movimiento ya se generó: se cierra el ciclo de distribución. exists() porque el
+        # core borra las reglas manuales que quedan en cero.
+        self.exists().forum_clear_distribution()
+        return {'pedido': pedido, 'fallidas': fallidas, 'pickings': pickings}
 
     def _forum_reponer_en_fondo(self, force_to_max=False, automatizar=False):
         """Muchas reglas: se crea el proceso en segundo plano y se responde enseguida."""
@@ -916,13 +1010,18 @@ class StockWarehouseOrderpoint(models.Model):
         return productos.filtered(lambda p: p.id in con_negativo)
 
     def action_replenish_auto(self):
-        """Override para validar stock en origen antes de automatizar."""
+        """Override: mismo reparto que «Ordenar» cuando el origen no alcanza.
+
+        El core pone el disparo en automático y delega en `action_replenish`, así que el
+        super va con el control ya resuelto para no evaluarlo dos veces.
+        """
         if len(self) > self.env['forum.reposicion.proceso']._umbral():
             return self._forum_reponer_en_fondo(automatizar=True)
-        unfulfillable = self._check_origin_stock()
-        if unfulfillable:
-            self._raise_origin_stock_error(unfulfillable)
-        res = super().action_replenish_auto()
+        if not self.env.context.get('forum_omitir_control_origen') \
+                and self._check_origin_stock():
+            return self._forum_accion_distribuir_y_ordenar(automatizar=True)
+        res = super(StockWarehouseOrderpoint, self.with_context(
+            forum_omitir_control_origen=True)).action_replenish_auto()
         self.exists().forum_clear_distribution()
         return res
 
@@ -998,7 +1097,3 @@ class StockWarehouseOrderpoint(models.Model):
         return _(
             "Stock insuficiente en origen para las siguientes reglas:\n\n%s"
         ) % '\n'.join(detail_lines)
-
-    def _raise_origin_stock_error(self, unfulfillable):
-        message = self._build_warning_message(unfulfillable)
-        raise UserError(message)
