@@ -95,15 +95,15 @@ listados como «sin stock» en el resumen final.
 
 ## Los cinco criterios reparten lo MISMO; lo que cambia es a quién le toca
 
-Medido el 11/12 por el camino real del wizard, sobre el caso del Perfume Forum Euphoria
-(39 reglas piden 1.648, hay 615 en CENTRO LOGISTICO, múltiplo 16):
+Medido el 12/12 por el camino real del wizard, sobre el caso del Perfume Forum Euphoria
+(39 reglas piden 1.728, hay 615 en CENTRO LOGISTICO, múltiplo 16):
 
     criterio                        reparte  completas  a medias  en cero
     Proporcional a la demanda           608          5        15       19
     Por demanda (mayor primero)         608          9         0       30
-    Por prioridad de almacén            608         15         1       23
+    Por prioridad de almacén            608         15         0       24
     Igualitaria                         608          6        32        1
-    Por rotación de producto            608         15         1       23
+    Por rotación de producto            608         15         0       24
 
 Los cinco asignan 608 de 615: las 7 que sobran no llegan a un múltiplo. La elección no es
 "cuánto stock se aprovecha" sino "qué forma tiene el reparto": pocas sucursales servidas
