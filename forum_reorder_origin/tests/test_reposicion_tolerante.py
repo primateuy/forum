@@ -94,8 +94,8 @@ class TestReposicionTolerante(TransactionCase):
 
     def test_cumplibles_se_calcula_una_vez_por_peticion(self):
         Orderpoint = self.env['stock.warehouse.orderpoint']
-        with patch.object(type(Orderpoint), '_origin_unfulfillable_ids', autospec=True,
-                          return_value=set()) as calculo:
+        with patch.object(type(Orderpoint), '_origin_shortfall_kinds', autospec=True,
+                          return_value={}) as calculo:
             Orderpoint.search([('origin_stock_warning', '=', False)], limit=1)
             Orderpoint.search_count([('origin_stock_warning', '=', False)])
             self.assertEqual(calculo.call_count, 1)

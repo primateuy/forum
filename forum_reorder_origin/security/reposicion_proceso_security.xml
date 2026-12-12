@@ -32,4 +32,12 @@
         <field name="domain_force">[('proceso_id.company_id', 'in', company_ids)]</field>
     </record>
 
+    <!-- El faltante por grupo se calcula sobre todas las reglas candidatas, sin filtrar por
+         compañía: cada renglón se recorta acá, por el almacén origen al que pertenece. -->
+    <record id="forum_reorder_shortfall_group_rule_company" model="ir.rule">
+        <field name="name">Faltante en origen: multicompañía</field>
+        <field name="model_id" ref="model_forum_reorder_shortfall_group"/>
+        <field name="domain_force">[('company_id', 'in', company_ids)]</field>
+    </record>
+
 </odoo>

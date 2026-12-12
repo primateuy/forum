@@ -5,7 +5,19 @@
         <field name="model">forum.reorder.distribution.wizard</field>
         <field name="arch" type="xml">
             <form string="Distribuir Stock Insuficiente">
-                <div class="alert alert-info" role="alert" invisible="has_previous">
+                <div class="alert alert-warning" role="alert"
+                     invisible="not ordenar_tras_aplicar">
+                    <b>El stock del almacén origen no alcanza para todo lo que se pidió.</b>
+                    Elegí con qué criterio repartir lo que hay: al confirmar se ordena el
+                    resultado en el mismo paso.
+                    <br/>
+                    Las reglas que no entren en el disponible quedan sin ordenar, y las que
+                    entren a medias se ordenan por lo que haya —nunca por menos del múltiplo
+                    de distribución del producto—. Al terminar vas a ver el detalle de lo
+                    ordenado y lo que quedó sin cumplir.
+                </div>
+                <div class="alert alert-info" role="alert"
+                     invisible="has_previous or ordenar_tras_aplicar">
                     Los grupos de abajo piden más de lo que hay en su almacén origen. Elegí un
                     criterio para repartir el stock disponible entre las reglas de cada grupo.
                     El resultado se escribe en "Por Ordenar" y queda editable a mano: podés
@@ -15,7 +27,8 @@
                     otro criterio tantas veces como quieras, hasta que presiones "Ordenar" y
                     el reabastecimiento se efectivice.
                 </div>
-                <div class="alert alert-warning" role="alert" invisible="not has_previous">
+                <div class="alert alert-warning" role="alert"
+                     invisible="not has_previous or ordenar_tras_aplicar">
                     Estos grupos <b>ya tienen un criterio aplicado</b>. Si elegís otro y
                     aplicás, el reparto se recalcula desde la demanda original de cada regla
                     —no sobre el reparto anterior— así que el resultado es el mismo que si
@@ -28,6 +41,8 @@
                 <group>
                     <group>
                         <field name="has_previous" invisible="1"/>
+                        <field name="ordenar_tras_aplicar" invisible="1"/>
+                        <field name="automatizar" invisible="1"/>
                         <field name="previous_strategy" invisible="not has_previous"/>
                         <field name="distribution_strategy"/>
                         <field name="strategy_warehouse_ids" widget="many2many_tags"
@@ -49,11 +64,20 @@
                     </tree>
                 </field>
                 <field name="orderpoint_ids" invisible="1"/>
+                <field name="source_orderpoint_ids" invisible="1"/>
                 <footer>
+                    <button name="action_apply_and_order" string="Distribuir y Ordenar"
+                            type="object" class="btn-primary"
+                            invisible="not ordenar_tras_aplicar"/>
+                    <button name="action_apply" string="Sólo distribuir, sin ordenar"
+                            type="object" class="btn-secondary"
+                            invisible="not ordenar_tras_aplicar"/>
                     <button name="action_apply" string="Aplicar criterio" type="object"
-                            class="btn-primary" invisible="has_previous"/>
+                            class="btn-primary"
+                            invisible="has_previous or ordenar_tras_aplicar"/>
                     <button name="action_apply" string="Cambiar el criterio aplicado"
-                            type="object" class="btn-primary" invisible="not has_previous"/>
+                            type="object" class="btn-primary"
+                            invisible="not has_previous or ordenar_tras_aplicar"/>
                     <button string="Cancelar" class="btn-secondary" special="cancel"/>
                 </footer>
             </form>

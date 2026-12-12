@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_forum_reorder_result_wizard" model="ir.ui.view">
+        <field name="name">forum.reorder.result.wizard.form</field>
+        <field name="model">forum.reorder.result.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Resultado del reabastecimiento">
+                <div class="alert alert-success" role="alert"
+                     invisible="sin_stock or con_error">
+                    Se ordenaron <field name="completas" class="oe_inline" readonly="1"/>
+                    regla(s) completas de <field name="total" class="oe_inline" readonly="1"/>,
+                    por <field name="qty_ordered" class="oe_inline" readonly="1"/> unidades
+                    sobre <field name="qty_requested" class="oe_inline" readonly="1"/> pedidas.
+                </div>
+                <div class="alert alert-warning" role="alert"
+                     invisible="not sin_stock and not con_error">
+                    <strong>Reabastecimiento parcial.</strong>
+                    Se ordenaron <field name="qty_ordered" class="oe_inline" readonly="1"/>
+                    unidades de las <field name="qty_requested" class="oe_inline" readonly="1"/>
+                    pedidas:
+                    <field name="completas" class="oe_inline" readonly="1"/> regla(s) completas,
+                    <field name="incompletas" class="oe_inline" readonly="1"/> incompleta(s),
+                    <field name="sin_stock" class="oe_inline" readonly="1"/> sin stock
+                    disponible y
+                    <field name="con_error" class="oe_inline" readonly="1"/> con error,
+                    de <field name="total" class="oe_inline" readonly="1"/> en total.
+                    <br/>
+                    Las que no se cumplieron siguen en la lista pidiendo lo mismo: cuando
+                    entre stock al almacén origen se pueden volver a ordenar.
+                </div>
+                <group>
+                    <field name="strategy" readonly="1"/>
+                </group>
+                <field name="line_ids" nolabel="1" readonly="1">
+                    <tree string="Detalle por regla" create="false" delete="false"
+                          decoration-danger="estado == 'error'"
+                          decoration-warning="estado == 'sin_stock'"
+                          decoration-info="estado == 'incompleta'">
+                        <field name="product_id"/>
+                        <field name="warehouse_id"/>
+                        <field name="origin_warehouse_id" optional="hide"/>
+                        <field name="location_id" optional="hide"/>
+                        <field name="qty_requested" sum="Total pedido"/>
+                        <field name="qty_ordered" sum="Total ordenado"/>
+                        <field name="qty_missing" sum="Total sin pedir"/>
+                        <field name="estado"/>
+                        <field name="motivo" optional="show"/>
+                    </tree>
+                </field>
+                <field name="pendiente_ids" invisible="1"/>
+                <field name="picking_ids" invisible="1"/>
+                <footer>
+                    <button name="action_ver_pendientes" string="Ver reglas sin cumplir"
+                            type="object" class="btn-primary"
+                            invisible="not pendiente_ids"/>
+                    <button name="action_ver_operaciones" string="Ver operaciones generadas"
+                            type="object" class="btn-secondary"
+                            invisible="not picking_ids"/>
+                    <button string="Cerrar" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+</odoo>

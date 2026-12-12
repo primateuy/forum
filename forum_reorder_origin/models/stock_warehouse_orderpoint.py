@@ -22,7 +22,9 @@ _logger = logging.getLogger(__name__)
 # ventana.
 _REPORTE_ULTIMO = {}
 
-# Clave de la caché por transacción del conjunto de reglas no cumplibles.
+# Clave de la caché por transacción del conjunto de reglas no cumplibles. Guarda un dict
+# {id de regla: 'sin_stock' | 'parcial'}: las dos clases salen de la misma agrupación, así que
+# calcularlas por separado sería recorrer dos veces las ~790 mil reglas candidatas.
 CACHE_NO_CUMPLIBLES = 'forum_reorder_origin.no_cumplibles'
 
 
@@ -54,6 +56,18 @@ class StockWarehouseOrderpoint(models.Model):
         string='Alerta Stock Origen',
         compute='_compute_origin_stock_warning',
         search='_search_origin_stock_warning',
+    )
+    origin_shortfall_kind = fields.Selection(
+        [('sin_stock', 'Sin stock en origen'),
+         ('parcial', 'Alcanza sólo para algunas')],
+        string='Motivo del faltante',
+        compute='_compute_origin_stock_warning',
+        search='_search_origin_shortfall_kind',
+        help='Por qué el grupo de esta regla no se puede cumplir.\n'
+             'Sin stock: el almacén origen está en cero. No hay nada para repartir y ningún '
+             'criterio de distribución cambia el resultado: hay que reponer el origen.\n'
+             'Alcanza sólo para algunas: hay stock, pero no para todas las reglas que '
+             'compiten por él. Es el caso que resuelve el criterio de distribución.',
     )
     origin_qty_shortfall = fields.Float(
         string='[Origen] Faltante',
@@ -429,8 +443,8 @@ class StockWarehouseOrderpoint(models.Model):
         }
 
     @api.model
-    def _origin_unfulfillable_ids_todas(self):
-        """Las no cumplibles de TODAS las candidatas, calculadas una vez por transacción.
+    def _origin_shortfall_kinds_todas(self):
+        """El motivo de TODAS las no cumplibles, calculado una vez por transacción.
 
         La lista filtrada por «cumplibles» pide el mismo dominio varias veces en una sola
         petición (búsqueda, conteo, agrupaciones) y cada vez reagrupaba las 125 mil reglas
@@ -439,8 +453,13 @@ class StockWarehouseOrderpoint(models.Model):
         """
         cache = self.env.cr.cache
         if CACHE_NO_CUMPLIBLES not in cache:
-            cache[CACHE_NO_CUMPLIBLES] = frozenset(self._origin_unfulfillable_ids())
+            cache[CACHE_NO_CUMPLIBLES] = self._origin_shortfall_kinds()
         return cache[CACHE_NO_CUMPLIBLES]
+
+    @api.model
+    def _origin_unfulfillable_ids_todas(self):
+        """Ídem _origin_shortfall_kinds_todas, sólo los ids."""
+        return frozenset(self._origin_shortfall_kinds_todas())
 
     @api.model
     def _limpiar_cache_no_cumplibles(self):
@@ -453,12 +472,29 @@ class StockWarehouseOrderpoint(models.Model):
         Si el grupo no alcanza, se marcan TODAS sus reglas: el faltante es del conjunto, no
         de una fila en particular.
         """
+        return set(self._origin_shortfall_kinds(restrict_to=restrict_to))
+
+    @api.model
+    def _origin_shortfall_kinds(self, restrict_to=None):
+        """Clasifica cada regla no cumplible según POR QUÉ no se cumple.
+
+        La diferencia es operativa, no cosmética: con el origen en cero no hay nada que
+        repartir y ningún criterio de distribución cambia el resultado — hay que reponer el
+        almacén origen. Con stock parcial, en cambio, el criterio decide qué sucursales se
+        sirven. Mezclarlas en un solo filtro deja al usuario eligiendo criterio sobre reglas
+        donde el criterio no puede hacer nada.
+
+        :return: dict {id de regla: 'sin_stock' | 'parcial'}. Las reglas cuyo grupo entra en
+            el stock disponible no aparecen.
+        """
         grupos = self._group_candidates_by_origin(restrict_to=restrict_to,
                                                   only_shortfall=True)
-        ids = set()
+        tipos = {}
         for datos in grupos.values():
-            ids.update(datos['orderpoints'].ids)
-        return ids
+            tipo = 'parcial' if (datos.get('available') or 0.0) > 0 else 'sin_stock'
+            for op_id in datos['orderpoints'].ids:
+                tipos[op_id] = tipo
+        return tipos
 
     @api.depends('origin_qty_available', 'qty_to_order', 'forum_demand_effective',
                  'origin_warehouse_id', 'product_id')
@@ -468,15 +504,20 @@ class StockWarehouseOrderpoint(models.Model):
         El compute mira registros hermanos fuera de self, así que el agrupador busca todos
         los candidatos y no solo los de self; los @api.depends alcanzan para disparar el
         recálculo, pero no para delimitar qué se lee.
+
+        Resuelve el aviso y el motivo juntos: salen de la misma clasificación, y calcularlos
+        en dos computes distintos agruparía dos veces las mismas reglas al pintar la lista.
         """
         if not self:
             return
         # Si la petición ya calculó el conjunto completo (el filtro de la lista), se reusa.
-        con_warning = self.env.cr.cache.get(CACHE_NO_CUMPLIBLES)
-        if con_warning is None:
-            con_warning = self._origin_unfulfillable_ids(restrict_to=self)
+        tipos = self.env.cr.cache.get(CACHE_NO_CUMPLIBLES)
+        if tipos is None:
+            tipos = self._origin_shortfall_kinds(restrict_to=self)
         for op in self:
-            op.origin_stock_warning = op.id in con_warning
+            tipo = tipos.get(op.id)
+            op.origin_stock_warning = bool(tipo)
+            op.origin_shortfall_kind = tipo or False
 
     def _search_origin_stock_warning(self, operator, value):
         """Filtro que usa exactamente el mismo criterio de agrupación que el campo."""
@@ -484,6 +525,22 @@ class StockWarehouseOrderpoint(models.Model):
         if operator == '=' and value:
             return [('id', 'in', list(con_warning))]
         return [('id', 'not in', list(con_warning))]
+
+    def _search_origin_shortfall_kind(self, operator, value):
+        """Filtro por motivo del faltante, sobre la misma clasificación que el campo."""
+        tipos = self._origin_shortfall_kinds_todas()
+        if operator not in ('=', '!=', 'in', 'not in'):
+            raise UserError(_('El motivo del faltante sólo se puede filtrar por igualdad.'))
+        buscados = value if isinstance(value, (list, tuple)) else [value]
+        # Buscar por "sin motivo" es pedir las reglas cumplibles: no están en el dict.
+        if not any(buscados):
+            ids = list(tipos)
+            negado = operator in ('=', 'in')
+            return [('id', 'not in', ids)] if negado else [('id', 'in', ids)]
+        ids = [op_id for op_id, tipo in tipos.items() if tipo in buscados]
+        if operator in ('=', 'in'):
+            return [('id', 'in', ids)]
+        return [('id', 'not in', ids)]
 
     @api.model
     def _prorratear_faltante(self, orderpoints, faltante_grupo, demanda_grupo,
@@ -582,12 +639,17 @@ class StockWarehouseOrderpoint(models.Model):
         reglas hermanas cuando se edita el qty_to_order de una sola.
         """
         candidatos = self._write_origin_qty_shortfall()
+        # Misma foto, dos vistas: la columna de cada regla y el resumen por grupo. Se
+        # refrescan juntas para que no puedan contradecirse en pantalla.
+        grupos = self.env['forum.reorder.shortfall.group']._forum_refrescar()
         return {
             'type': 'ir.actions.client',
             'tag': 'display_notification',
             'params': {
                 'title': _('Faltante recalculado'),
-                'message': _('Se recalculó el faltante en origen de %s reglas.') % len(candidatos),
+                'message': _('Se recalculó el faltante en origen de %(reglas)s reglas, '
+                             'agrupadas en %(grupos)s combinaciones de producto y almacén '
+                             'origen.') % {'reglas': len(candidatos), 'grupos': grupos},
                 'type': 'success',
                 'sticky': False,
             },
@@ -670,7 +732,13 @@ class StockWarehouseOrderpoint(models.Model):
         }
 
     def action_replenish(self, force_to_max=False):
-        """Override para validar stock en origen antes de reabastecer.
+        """Override para repartir el stock del origen cuando no alcanza, en vez de cortar.
+
+        Si alguna regla compite por un stock que no da, NO se aborta el lote: se abre el
+        wizard de distribución para elegir el criterio de reparto y ordenar lo que haya
+        (decisión de Diego, 11-12-2026). Antes se levantaba un UserError con el detalle y
+        no se ordenaba nada, ni siquiera las reglas que sí tenían stock: con 11 reglas
+        pidiendo 672 sobre 615 disponibles no salía ni una.
 
         Con más de una regla seleccionada, el reabastecimiento es TOLERANTE: una regla sin ruta
         (o con cualquier otro error de abastecimiento) no tira abajo las demás. El core ya sabe
@@ -694,27 +762,172 @@ class StockWarehouseOrderpoint(models.Model):
             # Antes del control: si no, se controla la cantidad actual y después el core la
             # sube al máximo sin volver a mirar el origen.
             self._forum_ajustar_al_maximo()
-        unfulfillable = self._check_origin_stock()
-        if unfulfillable:
-            self._raise_origin_stock_error(unfulfillable)
+        if not self.env.context.get('forum_omitir_control_origen') \
+                and self._check_origin_stock():
+            return self._forum_accion_distribuir_y_ordenar()
         if len(self) <= 1:
             res = super().action_replenish(force_to_max=force_to_max)
         else:
-            errores = self.env.cr.cache.setdefault('forum_reposicion_errores', [])
-            del errores[:]
-            res = super(StockWarehouseOrderpoint, self.with_context(
-                reposicion_tolerante=True,
-                stock_proceso_masivo=True,
-                wis_encolar_envios=True,
-            )).action_replenish(force_to_max=force_to_max)
+            res, errores, _ops = self._forum_reponer_capturando(force_to_max=force_to_max)
             if errores:
                 res = self._notificacion_reposicion_parcial(errores)
-            del errores[:]
         # Acá la decisión se efectivizó: el movimiento ya se generó, así que el ciclo de
         # distribución se cierra y la foto se descarta. exists() porque el action_replenish
         # del core borra las reglas manuales que quedan en cero.
         self.exists().forum_clear_distribution()
         return res
+
+    def _forum_accion_distribuir_y_ordenar(self, automatizar=False):
+        """Abre el wizard de criterio de distribución en modo «repartir y ordenar».
+
+        Es la salida al stock insuficiente: el usuario elige cómo repartir lo que hay en el
+        almacén origen y, en el mismo paso, se ordena el resultado. Las reglas llegan por
+        `active_ids`, que es como el wizard arma los grupos con faltante.
+
+        Salvo que no haya NADA que repartir: ver _forum_aviso_sin_stock_en_origen.
+        """
+        aviso = self._forum_aviso_sin_stock_en_origen()
+        if aviso:
+            return aviso
+        action = self.env['ir.actions.actions']._for_xml_id(
+            'forum_reorder_origin.action_forum_reorder_distribution')
+        action['name'] = _('Stock insuficiente en origen: repartir y ordenar')
+        action['context'] = {
+            'active_model': self._name,
+            'active_ids': self.ids,
+            'active_id': self.ids[0] if self.ids else False,
+            'forum_ordenar_tras_distribuir': True,
+            'forum_automatizar': automatizar,
+        }
+        return action
+
+    def _forum_aviso_sin_stock_en_origen(self):
+        """Avisa, en vez de abrir el criterio, cuando no hay NADA que repartir.
+
+        Elegir un criterio de distribución sobre un origen en cero es pedirle al usuario que
+        decida cómo repartir cero unidades: el wizard se abre igual, reparte cero, y el
+        resumen final dice que no se ordenó nada. Son tres clics para llegar a una respuesta
+        que se sabía desde el principio, y lo que hay que hacer —reponer el almacén origen—
+        no aparece por ningún lado.
+
+        Sólo corta cuando TODOS los grupos del pedido están en cero. Si hay aunque sea uno
+        con stock parcial, el criterio sí tiene sentido y el wizard se abre: los grupos sin
+        stock salen listados como «sin stock» en el resumen final.
+
+        :return: la notificación, o False si hay algo para repartir.
+        """
+        grupos = self._group_candidates_by_origin(restrict_to=self, only_shortfall=True)
+        if not grupos or any((d.get('available') or 0.0) > 0 for d in grupos.values()):
+            return False
+
+        # Qué reponer y dónde: es la única acción posible, así que va en el mensaje.
+        por_almacen = {}
+        for (product_id, warehouse_id), datos in grupos.items():
+            por_almacen.setdefault(warehouse_id, []).append((product_id, datos['demand']))
+        partes = []
+        for warehouse_id, items in por_almacen.items():
+            almacen = self.env['stock.warehouse'].browse(warehouse_id)
+            if len(items) == 1:
+                producto = self.env['product.product'].browse(items[0][0])
+                partes.append(_('%(producto)s en %(almacen)s (hacen falta %(cantidad)s)') % {
+                    'producto': producto.display_name,
+                    'almacen': almacen.display_name,
+                    'cantidad': int(items[0][1]) if items[0][1] == int(items[0][1]) else items[0][1],
+                })
+            else:
+                partes.append(_('%(productos)s productos en %(almacen)s') % {
+                    'productos': len(items), 'almacen': almacen.display_name})
+        reglas = sum(len(d['orderpoints']) for d in grupos.values())
+        return {
+            'type': 'ir.actions.client',
+            'tag': 'display_notification',
+            'params': {
+                'title': _('No hay stock en el almacén origen'),
+                'message': _(
+                    'Ninguna de las %(reglas)s reglas se puede abastecer: el origen está en '
+                    'cero. No hay nada para repartir, así que no tiene sentido elegir un '
+                    'criterio de distribución.\n\nHay que reponer primero: %(detalle)s.'
+                ) % {'reglas': reglas, 'detalle': '; '.join(partes)},
+                'type': 'warning',
+                'sticky': True,
+            },
+        }
+
+    def _forum_reponer_capturando(self, force_to_max=False, con_operaciones=False):
+        """Repone en modo tolerante y devuelve (respuesta del core, errores, operaciones).
+
+        El modo tolerante es el del planificador (`raise_user_error=False`): una regla sin
+        ruta no tira abajo las demás, y los errores se juntan en el cache del cursor en vez
+        de levantarse. Acá se recogen para el aviso o para el resumen del reparto.
+        """
+        errores = self.env.cr.cache.setdefault('forum_reposicion_errores', [])
+        del errores[:]
+        ultimo_move = 0
+        if con_operaciones:
+            self.env.flush_all()
+            self.env.cr.execute('SELECT coalesce(max(id), 0) FROM stock_move')
+            ultimo_move = self.env.cr.fetchone()[0]
+        res = super(StockWarehouseOrderpoint, self.with_context(
+            reposicion_tolerante=True,
+            stock_proceso_masivo=True,
+            wis_encolar_envios=True,
+        )).action_replenish(force_to_max=force_to_max)
+        capturados = list(errores)
+        del errores[:]
+        operaciones = (self._forum_operaciones_creadas(ultimo_move) if con_operaciones
+                       else self.env['stock.picking'])
+        return res, capturados, operaciones
+
+    def _forum_operaciones_creadas(self, ultimo_move):
+        """Las operaciones que recibieron movimientos nuevos en esta transacción.
+
+        Por el movimiento y no por la regla: el core borra las reglas manuales que quedan en
+        cero después de ordenar y el vínculo se pierde (mismo criterio que el proceso en
+        segundo plano).
+        """
+        self.env.flush_all()
+        self.env.cr.execute("""
+            SELECT DISTINCT picking_id FROM stock_move
+             WHERE id > %s AND picking_id IS NOT NULL
+               AND create_date = (now() AT TIME ZONE 'UTC')""", [ultimo_move])
+        ids = [fila[0] for fila in self.env.cr.fetchall()]
+        return self.env['stock.picking'].browse(ids)
+
+    def forum_ordenar_parcial(self):
+        """Ordena estas reglas salteando el control de stock en origen.
+
+        Lo llama el wizard de distribución una vez repartido el stock: las cantidades ya
+        entran en el disponible, así que volver a controlarlas sólo abriría de nuevo el
+        mismo diálogo.
+
+        Lo que pide y lo que se ordena se fotografía ANTES de llamar al core, porque
+        después `qty_to_order` se recalcula y las reglas manuales que quedan en cero se
+        borran: el resumen no podría reconstruirlo.
+
+        :return: dict con 'pedido' {id: datos de la regla}, 'fallidas' {id: motivo} y
+            'pickings' (las operaciones generadas).
+        """
+        pedido = {
+            op.id: {
+                'orderpoint_id': op.id,
+                'product_id': op.product_id.id,
+                'warehouse_id': op.warehouse_id.id,
+                'location_id': op.location_id.id,
+                'origin_warehouse_id': op.origin_warehouse_id.id,
+                'qty_requested': op.forum_demand_effective,
+                'qty_ordered': op.qty_to_order,
+            }
+            for op in self
+        }
+        _res, errores, pickings = self._forum_reponer_capturando(con_operaciones=True)
+        fallidas = {}
+        for orderpoint, mensaje in errores:
+            if orderpoint:
+                fallidas[orderpoint.id] = (mensaje or '').strip().splitlines()[0][:500]
+        # El movimiento ya se generó: se cierra el ciclo de distribución. exists() porque el
+        # core borra las reglas manuales que quedan en cero.
+        self.exists().forum_clear_distribution()
+        return {'pedido': pedido, 'fallidas': fallidas, 'pickings': pickings}
 
     def _forum_reponer_en_fondo(self, force_to_max=False, automatizar=False):
         """Muchas reglas: se crea el proceso en segundo plano y se responde enseguida."""
@@ -916,13 +1129,18 @@ class StockWarehouseOrderpoint(models.Model):
         return productos.filtered(lambda p: p.id in con_negativo)
 
     def action_replenish_auto(self):
-        """Override para validar stock en origen antes de automatizar."""
+        """Override: mismo reparto que «Ordenar» cuando el origen no alcanza.
+
+        El core pone el disparo en automático y delega en `action_replenish`, así que el
+        super va con el control ya resuelto para no evaluarlo dos veces.
+        """
         if len(self) > self.env['forum.reposicion.proceso']._umbral():
             return self._forum_reponer_en_fondo(automatizar=True)
-        unfulfillable = self._check_origin_stock()
-        if unfulfillable:
-            self._raise_origin_stock_error(unfulfillable)
-        res = super().action_replenish_auto()
+        if not self.env.context.get('forum_omitir_control_origen') \
+                and self._check_origin_stock():
+            return self._forum_accion_distribuir_y_ordenar(automatizar=True)
+        res = super(StockWarehouseOrderpoint, self.with_context(
+            forum_omitir_control_origen=True)).action_replenish_auto()
         self.exists().forum_clear_distribution()
         return res
 
@@ -998,7 +1216,3 @@ class StockWarehouseOrderpoint(models.Model):
         return _(
             "Stock insuficiente en origen para las siguientes reglas:\n\n%s"
         ) % '\n'.join(detail_lines)
-
-    def _raise_origin_stock_error(self, unfulfillable):
-        message = self._build_warning_message(unfulfillable)
-        raise UserError(message)

@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="view_forum_reorder_shortfall_group_tree" model="ir.ui.view">
+        <field name="name">forum.reorder.shortfall.group.tree</field>
+        <field name="model">forum.reorder.shortfall.group</field>
+        <field name="arch" type="xml">
+            <tree string="Faltantes en Origen" create="false" edit="false" delete="false"
+                  decoration-danger="estado == 'sin_stock'"
+                  decoration-warning="estado == 'parcial'"
+                  decoration-muted="estado == 'cubierto'"
+                  sample="1">
+                <field name="product_id" readonly="1"/>
+                <field name="origin_warehouse_id" readonly="1"/>
+                <field name="estado" readonly="1" widget="badge"
+                       decoration-danger="estado == 'sin_stock'"
+                       decoration-warning="estado == 'parcial'"
+                       decoration-success="estado == 'cubierto'"/>
+                <field name="orderpoint_count" readonly="1" sum="Reglas en total"/>
+                <field name="demand_qty" readonly="1" sum="Piden en total"/>
+                <field name="available_qty" readonly="1"
+                       help="No se totaliza: cada renglón mira el stock de su propio almacén origen."/>
+                <field name="shortfall_qty" readonly="1" sum="Faltante total"/>
+                <field name="coverage_rate" readonly="1" widget="progressbar"/>
+                <field name="compute_date" readonly="1" optional="hide"/>
+                <field name="company_id" readonly="1" column_invisible="True"/>
+                <button name="action_ver_reglas" type="object" icon="fa-list-ul"
+                        string="Ver las reglas" title="Ver las reglas de este grupo"/>
+                <button name="action_distribuir" type="object" icon="fa-random"
+                        string="Distribuir" title="Repartir el stock disponible entre estas reglas"
+                        invisible="estado != 'parcial'"/>
+            </tree>
+        </field>
+    </record>
+
+    <record id="view_forum_reorder_shortfall_group_search" model="ir.ui.view">
+        <field name="name">forum.reorder.shortfall.group.search</field>
+        <field name="model">forum.reorder.shortfall.group</field>
+        <field name="arch" type="xml">
+            <search string="Faltantes en Origen">
+                <field name="product_id"/>
+                <field name="origin_warehouse_id"/>
+                <filter string="Sin stock en origen" name="filter_sin_stock"
+                        domain="[('estado', '=', 'sin_stock')]"
+                        help="El almacén origen está en cero. Ningún criterio de distribución
+                              puede repartir lo que no existe: hay que reponer el origen."/>
+                <filter string="Alcanza sólo para algunas" name="filter_parcial"
+                        domain="[('estado', '=', 'parcial')]"
+                        help="Hay stock en el origen, pero no para todas las reglas que
+                              compiten por él. Es el caso que resuelve el criterio de
+                              distribución."/>
+                <filter string="Cumplibles" name="filter_cubierto"
+                        domain="[('estado', '=', 'cubierto')]"/>
+                <separator/>
+                <filter string="Con faltante" name="filter_con_faltante"
+                        domain="[('shortfall_qty', '&gt;', 0)]"/>
+                <group expand="0" string="Agrupar por">
+                    <filter string="Estado" name="group_estado"
+                            context="{'group_by': 'estado'}"/>
+                    <filter string="Almacén Origen" name="group_origin_warehouse"
+                            context="{'group_by': 'origin_warehouse_id'}"/>
+                    <filter string="Producto" name="group_product"
+                            context="{'group_by': 'product_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_forum_reorder_shortfall_group" model="ir.actions.act_window">
+        <field name="name">Faltantes en Origen</field>
+        <field name="res_model">forum.reorder.shortfall.group</field>
+        <field name="view_mode">tree</field>
+        <field name="search_view_id" ref="view_forum_reorder_shortfall_group_search"/>
+        <field name="context">{'search_default_filter_con_faltante': 1}</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                No hay faltantes calculados
+            </p>
+            <p>
+                Esta pantalla muestra un renglón por cada combinación de producto y almacén
+                origen cuyas reglas de reabastecimiento compiten por el mismo stock.
+            </p>
+            <p>
+                Es una foto: se arma con «Recalcular Faltante en Origen» desde la lista de
+                reglas, o con el botón Actualizar de acá arriba.
+            </p>
+        </field>
+    </record>
+
+    <!-- El refresco va como accion de servidor para poder dispararlo desde el menu sin
+         tener ningun renglon seleccionado: la primera vez la tabla esta vacia. -->
+    <record id="action_refrescar_shortfall_group" model="ir.actions.server">
+        <field name="name">Actualizar faltantes</field>
+        <field name="model_id" ref="model_forum_reorder_shortfall_group"/>
+        <field name="binding_model_id" ref="model_forum_reorder_shortfall_group"/>
+        <field name="binding_view_types">list</field>
+        <field name="state">code</field>
+        <field name="code">action = model.action_refrescar()</field>
+    </record>
+
+    <menuitem id="menu_forum_reorder_shortfall_group"
+              name="Faltantes en Origen"
+              parent="stock.menu_stock_warehouse_mgmt"
+              action="action_forum_reorder_shortfall_group"
+              groups="stock.group_stock_user"
+              sequence="55"/>
+
+</odoo>

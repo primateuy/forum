@@ -7,7 +7,6 @@ agrupa por `forum_demand_effective` y el control por `qty_to_order`: cuando el c
 recalculaba `qty_to_order` con `env.add_to_compute()` —lo que hace `stock.move` al cambiar—
 la demanda efectiva quedaba vieja, muchas veces en 0, y la regla no entraba al cálculo.
 """
-from odoo.exceptions import UserError
 from odoo.tests.common import TransactionCase, tagged
 
 from ..models.reposicion_proceso import PARAM_UMBRAL
@@ -77,12 +76,21 @@ class TestDemandaEfectivaSincronizada(TransactionCase):
         self.assertEqual(self._en_base(), (2.0, 2.0))
 
     def test_reponer_al_maximo_controla_la_cantidad_maxima(self):
+        """Al máximo pide 10 y en el centro hay 6: se ofrece repartir lo que hay.
+
+        Desde el 11-12-2026 el control no corta el reabastecimiento con un error: devuelve
+        el wizard de distribución para ordenar lo que el origen pueda cubrir.
+        """
         self.env['stock.quant']._update_available_quantity(
             self.producto, self.centro.lot_stock_id, 6)
         self.op.write({'product_min_qty': 5, 'product_max_qty': 10})
         self.op.qty_to_order = 5  # alcanza con 6 en el centro
-        with self.assertRaisesRegex(UserError, 'Stock insuficiente en origen'):
-            self.op.action_replenish(force_to_max=True)  # al máximo pide 10
+        accion = self.op.action_replenish(force_to_max=True)
+        self.assertEqual(accion['res_model'], 'forum.reorder.distribution.wizard')
+        self.assertEqual(self.op.qty_to_order, 10)
+        self.assertFalse(self.env['stock.move'].search([
+            ('product_id', '=', self.producto.id),
+            ('location_dest_id', '=', self.tienda.lot_stock_id.id)]))
 
     def test_reponer_al_maximo_que_alcanza_sigue_funcionando(self):
         self.env['stock.quant']._update_available_quantity(

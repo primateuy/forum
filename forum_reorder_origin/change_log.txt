@@ -11,6 +11,141 @@ Versiones de referencia (22/08/2026):
                                               stock.warehouse.orderpoint con ads_qty)
 
 
+17.0.2.8.0 — el faltante, visto por grupo y separado por motivo (11/12/2026)
+----------------------------------------------------------------------------
+
+Pedido de Diego: "quiero tener algún lugar donde pueda ver las 10 juntas como reglas cuyo
+stock en origen no alcanza para cumplirlas todas", y la observación de que en el filtro de
+no cumplibles conviven las que no tienen NADA en origen con las que tienen algo.
+
+## Lo que ya estaba bien
+
+El filtro "Reglas NO cumplibles" ya marcaba el grupo entero desde la 17.0.2.0.0: si la suma
+de (producto, almacén origen) no entra en el disponible, se marcan TODAS sus reglas. No hay
+una regla elegida como "la que no se cumple" — cuál queda afuera depende del criterio de
+reparto, y eso recién se sabe al aplicarlo. Verificado contra la base de validación con el
+caso del screenshot: Perfume Forum Euphoria, 36 reglas, 36 marcadas, 0 cumplibles.
+
+## El problema real: el conflicto es uno y se leía en 36 filas
+
+La lista muestra el conflicto repartido en tantas filas como sucursales lo pidan. Para saber
+que faltan 841 unidades había que sumar a mano.
+
+Modelo nuevo forum.reorder.shortfall.group: un renglón por (producto, almacén origen), con
+cuántas reglas compiten, lo que piden entre todas, lo disponible, el faltante y la cobertura.
+Desde cada renglón se abren las N reglas del conflicto, o se reparte el stock.
+
+Es una FOTO, por la misma razón que la columna de faltante de la regla: el disponible es
+free_qty con contexto de almacén, que no es una columna de la base y que ninguna dependencia
+de Odoo puede seguir. Se refresca con "Recalcular Faltante en Origen" — que ahora rehace las
+dos vistas de la misma foto en una sola pasada, para que no puedan contradecirse — o con
+"Actualizar faltantes" desde la propia pantalla.
+
+El refresco borra y recrea en vez de actualizar renglón por renglón: el agrupador ya devuelve
+el estado final de los ~31 mil grupos en una pasada, y comparar cada uno contra lo guardado
+costaría más que rehacerlos. Nadie referencia la tabla, así que no hay ids que preservar.
+
+## Los tres estados: el motivo del faltante cambia qué hay que hacer
+
+Medido sobre la base de validación (31.115 grupos candidatos):
+
+    Cubiertos (hay stock para todas)      2.172 grupos     33.420 reglas
+    Origen en CERO                       22.205 grupos    563.974 reglas
+    Parcial (hay algo, no alcanza)        6.738 grupos    192.568 reglas
+
+El 75 % de las reglas "no cumplibles" lo son porque el origen está en cero: ahí ningún
+criterio de distribución puede asignar unidades que no existen, y el botón "Distribuir Stock
+Insuficiente" no tiene nada que hacer. Mezclarlas con las parciales volvía el filtro
+inservible — 756.542 reglas en una sola lista.
+
+Campo nuevo origin_shortfall_kind en la regla ('sin_stock' / 'parcial'), con dos filtros
+propios en el buscador. El filtro "NO cumplibles" se mantiene, es la unión de los dos: hay
+favoritos guardados que lo usan.
+
+El campo sale de la MISMA agrupación que origin_stock_warning y se resuelve en el mismo
+compute: calcularlos por separado recorrería dos veces las ~790 mil reglas candidatas al
+pintar la lista. La caché por transacción pasó de guardar un frozenset de ids a un dict
+{id: motivo}, y _origin_unfulfillable_ids_todas quedó como las claves de ese dict.
+
+## Botón Distribuir: sólo donde hay algo que repartir
+
+action_distribuir rechaza los grupos sin stock y los cubiertos con un UserError que explica
+qué hacer en cada caso, en vez de abrir un wizard que no podría asignar nada.
+
+## Multicompañía
+
+El cálculo recorre todas las reglas candidatas sin filtrar por compañía (es una pasada sola
+para toda la base). El recorte se hace al leer, con una ir.rule sobre company_id, que sale
+del almacén origen del renglón.
+
+## Sin stock en origen: avisar, en vez de pedir un criterio para repartir cero
+
+Detectado al documentar el flujo. Con el origen en cero, «Ordenar» abría igual el wizard de
+criterio: el usuario elegía cómo repartir cero unidades, el motor asignaba cero a todos y el
+resumen final decía que no se ordenó nada. Tres pasos para llegar a una respuesta que se
+sabía desde el principio, y sin decir en ningún lado lo único accionable: reponer el origen.
+
+Ahora _forum_accion_distribuir_y_ordenar consulta antes a _forum_aviso_sin_stock_en_origen,
+que devuelve una notificación fija (sticky) con el producto, el almacén y la cantidad que
+hace falta, y no abre el wizard.
+
+Sólo corta cuando TODOS los grupos del pedido están en cero. Con un grupo parcial en la
+selección el criterio sí sirve y el wizard se abre como siempre; los grupos sin stock salen
+listados como «sin stock» en el resumen final.
+
+## Los cinco criterios reparten lo MISMO; lo que cambia es a quién le toca
+
+Medido el 11/12 por el camino real del wizard, sobre el caso del Perfume Forum Euphoria
+(39 reglas piden 1.648, hay 615 en CENTRO LOGISTICO, múltiplo 16):
+
+    criterio                        reparte  completas  a medias  en cero
+    Proporcional a la demanda           608          5        15       19
+    Por demanda (mayor primero)         608          9         0       30
+    Por prioridad de almacén            608         15         1       23
+    Igualitaria                         608          6        32        1
+    Por rotación de producto            608         15         1       23
+
+Los cinco asignan 608 de 615: las 7 que sobran no llegan a un múltiplo. La elección no es
+"cuánto stock se aprovecha" sino "qué forma tiene el reparto": pocas sucursales servidas
+enteras (secuenciales) o muchas servidas a medias (igualitaria, proporcional).
+
+Reproducible: scripts/medir_criterios.py en «Claude outputs/instructivo-reposicion-criterios»
+mide los cinco sobre el estado que deja action_restore_original_demand, con rollback.
+
+## «Por rotación de producto» hoy NO ordena por rotación
+
+ads_qty vale 0 en las 1.028.372 reglas de la base de validación. El mixin detecta que ningún
+candidato trae rotación y cae a _sort_by_priority, así que por_rotacion da exactamente el
+mismo resultado que por_prioridad_almacen (idéntico en la tabla de arriba, y no por azar).
+
+La causa está en setu_advance_reordering: ads_qty se llena sólo por un
+@api.onchange('average_sale_calculation_base'), o sea abriendo cada regla en el formulario y
+eligiendo a mano la base de cálculo. No hay cron ni compute que lo mantenga, y con un millón
+de reglas eso no es practicable sin una acción masiva.
+
+No se tocó: es una decisión funcional (qué período de venta promedio usar) y excede este
+cambio. Mientras tanto, para priorizar de verdad hay que usar «Por prioridad de almacén» y
+elegir los almacenes en el wizard, que es explícito.
+
+## Dato roto que la pantalla dejó a la vista (no se corrigió: es dato, no código)
+
+Al probar sobre la base de validación aparecieron 19 reglas con qty_to_order de entre 3 mil
+millones y 18 billones de unidades. Los valores son códigos de barras de productos cargados
+en el campo de cantidad (p. ej. la regla de PANDO 2 pide 5.765.005.098.800, y 5765005098800
+tiene la forma de los códigos de la familia 57650...). Cuatro son de almacenes z_ y quince de
+sucursales reales; casi todas del producto 3006500100200000 (Bolsa Mediana Forum - TNT).
+
+Distorsionan el faltante total de la pantalla y el reparto proporcional de ese grupo. No se
+tocaron: hay que decidir si se corrigen a mano o si hay un import que las está escribiendo.
+
+## Lo que no cambió
+
+- El criterio de agrupación, el motor de reparto y el flujo de "repartir y ordenar" de la
+  17.0.2.7.0.
+- El filtro "Reglas NO cumplibles" y los favoritos que lo usan.
+- La reposición en segundo plano.
+
+
 17.0.2.0.0 — corrección de agrupación, faltante totalizable y wizard de distribución
 ------------------------------------------------------------------------------------
 
@@ -553,3 +688,71 @@ que ordenarlas de nuevo a mano.
 
 Va junto con integracion_wis 0.9.7: un movimiento nuevo ya no se suma a una operación que WIS
 ya tiene (abre una nueva), que era además la que más chocaba con la cola.
+
+
+17.0.2.7.0 — stock insuficiente: repartir y ordenar, en vez de cortar (11/12/2026)
+-----------------------------------------------------------------------------------
+
+Pedido de Diego: «en vez de dar ese aviso que me diga qué reglas va a mandar y cuáles no por
+falta de disponibilidad, y que las mande igual».
+
+El control de stock en origen levantaba un UserError con el detalle de las reglas que no
+entraban y **no ordenaba nada**. El caso que lo disparó: Perfume Forum Euphoria, 11 sucursales
+pidiendo 672 sobre 615 disponibles en CENTRO LOGISTICO. Por 57 unidades de faltante no salía
+ni una de las 11, ni las reglas de otros productos que sí tenían stock en la misma selección.
+
+Ahora «Ordenar» (y «Automatizar») devuelven el wizard de criterio de distribución —el mismo
+del botón «Distribuir Stock Insuficiente»— en modo «repartir y ordenar»:
+
+- se elige el criterio (proporcional, mayor demanda, prioridad de almacén, igualitaria,
+  rotación) y el botón **«Distribuir y Ordenar»** reparte y ordena en un solo paso;
+- se ordena lo que quedó con cantidad: enteras y a medias. El motor de reparto nunca baja del
+  múltiplo de distribución del producto, así que una regla incompleta igual sale por una
+  cantidad que la sucursal puede recibir;
+- las reglas del grupo que no entran quedan **sin ordenar** y vuelven a su demanda original.
+  Si se las dejara en cero, el `action_replenish` del core las borra (son manuales y creadas
+  por OdooBot) y la sucursal perdería la regla;
+- las reglas de grupos que sí alcanzaban se ordenan igual, que es lo que antes frenaba el
+  error;
+- al terminar se abre el **resumen**: una línea por regla con lo que pedía, lo que se ordenó
+  y lo que quedó sin pedir, clasificadas en completa / incompleta / sin stock / con error, y
+  botones para abrir las reglas sin cumplir y las operaciones generadas.
+
+Detalles de implementación:
+
+- `_raise_origin_stock_error` desaparece; el control sigue siendo `_check_origin_stock`, que
+  no cambió. El bypass para ordenar después del reparto es el contexto
+  `forum_omitir_control_origen`.
+- El wizard reparte sobre el GRUPO entero (todas las reglas que compiten por el mismo stock,
+  estén seleccionadas o no), pero ordena sólo lo que el usuario seleccionó. A las ajenas se
+  les devuelve la demanda original: participan del reparto para que el criterio sea justo,
+  pero no quedan con el recorte escrito.
+- A las que el abastecimiento rechaza (sin ruta, por ejemplo) también se les devuelve la
+  demanda: no se generó ningún movimiento para ellas.
+- `default_get` y el reparto ahora agrupan con `restrict_to`, en vez de recorrer las ~126k
+  reglas candidatas de la base: el wizard pasó a abrirse desde «Ordenar», no sólo a pedido.
+- Al forzar el máximo, el ajuste al máximo se escribe antes de abrir el wizard: si se cancela,
+  las cantidades quedan ajustadas (antes el UserError revertía todo).
+
+Dos cosas que aparecieron al probarlo:
+
+- **«Forzar Reabastecimiento» no forzaba nada.** El wizard de aviso llamaba a
+  `super(type(orderpoints), orderpoints).action_replenish()` y eso vuelve a entrar al
+  override del módulo (la clase del registry está ANTES de la del addon en el MRO): el
+  control se evaluaba igual y el botón no ordenaba. Ahora el bypass es el contexto
+  `forum_omitir_control_origen`, que además conserva el reabastecimiento tolerante.
+- **El «Ordenar» del core cerraba el diálogo recién abierto.** Después de `doAction` hace
+  `doAction('stock.action_replenishment', {stackPosition: 'replaceCurrentAction'})`, y
+  ejecutar una acción principal dispara `dialog.closeAll()` (web/action_service.js:873). El
+  patch del controller ya existía por la selección por dominio; ahora, cuando la respuesta es
+  un diálogo, la lista se recarga recién al cerrarlo (`onClose`).
+
+Lo que NO cambió (decisión de Diego, 11-12-2026):
+
+- La reposición en segundo plano (más de 200 reglas) sigue salteando las reglas sin stock en
+  origen y listándolas en el proceso, como está desde el 13/10. No pasa por el criterio de
+  distribución.
+- El botón «Verificar Stock Origen» y su «Forzar Reabastecimiento» siguen igual, para el caso
+  de que la reposición venga por compra automática o por otro local.
+
+Al desplegar: `-u forum_reorder_origin` (modelos, vistas y el wizard de resumen nuevo).

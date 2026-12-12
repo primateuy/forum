@@ -1,6 +1,6 @@
 {
     'name': 'FORUM - Optimización Reglas de Abastecimiento',
-    'version': '17.0.2.6.0',
+    'version': '17.0.2.8.0',
     'category': 'Inventory/Inventory',
     'summary': 'Agrega información de origen, sincroniza múltiplos y valida stock en reglas de reabastecimiento',
     'description': """
@@ -16,9 +16,18 @@
         - El criterio de reparto se puede cambiar cuantas veces haga falta hasta ordenar:
           se guarda la demanda original y cada reparto se recalcula desde ahí
         - Acción para restaurar la demanda original y deshacer un reparto
+        - Stock insuficiente en origen: en vez de cortar el reabastecimiento, se ofrece el
+          criterio de distribución, se ordena lo que entra —completo o incompleto, siempre
+          respetando el múltiplo— y se cierra con un resumen navegable de lo cumplido y lo
+          pendiente
         - Reposición en segundo plano: con muchas reglas, «Ordenar» crea un proceso (REP/…)
           que corre por tandas encadenadas por HTTP, sin cron, con avance en vivo; las reglas
           sin stock en origen se saltean y se listan
+        - Pantalla «Faltantes en Origen»: un renglón por producto y almacén origen, con lo
+          que piden todas sus reglas juntas, lo disponible y lo que falta; desde ahí se ven
+          las N reglas del conflicto o se reparte el stock
+        - El faltante se separa en dos motivos: origen en cero (no hay nada que repartir) y
+          stock parcial (lo resuelve el criterio de distribución)
     """,
     'author': 'Primate',
     'website': 'https://primateuy.odoo.com',
@@ -31,7 +40,9 @@
         'data/reposicion_proceso_data.xml',
         'wizard/reorder_warning_wizard_views.xml',
         'wizard/reorder_distribution_wizard_views.xml',
+        'wizard/reorder_result_wizard_views.xml',
         'views/stock_orderpoint_views.xml',
+        'views/reorder_shortfall_group_views.xml',
         'views/product_template_views.xml',
         'views/reposicion_proceso_views.xml',
     ],
