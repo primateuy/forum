@@ -58,6 +58,10 @@ class ForumReorderShortfallGroup(models.Model):
     available_qty = fields.Float(
         string='Disponible en origen',
         digits='Product Unit of Measure',
+        group_operator=False,
+        help='Lo que hay en el almacén origen para este producto. No se totaliza: sumar el '
+             'disponible de grupos distintos no significa nada, porque cada uno mira el '
+             'stock de su propio almacén y el mismo stock aparecería contado varias veces.',
     )
     shortfall_qty = fields.Float(
         string='Faltante',
