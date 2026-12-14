@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates id="template" xml:space="preserve">
+
+    <!--
+        «Ordenar» y «Ordenar al máximo» son de logística central.
+
+        Están escritos en el template del core, no en la vista, así que no alcanza con un
+        `groups=`: la condición sale de `forumReposicion.central`, que el controlador resuelve
+        al arrancar. «Posponer» se deja como está: no genera movimientos.
+    -->
+    <t t-name="forum_reorder_origin.StockOrderpoint.Buttons"
+       t-inherit="stock.StockOrderpoint.Buttons" t-inherit-mode="extension">
+        <xpath expr="//button[hasclass('o_button_order')]" position="attributes">
+            <attribute name="t-if">nbSelected and forumReposicion.central</attribute>
+        </xpath>
+        <xpath expr="//button[hasclass('o_button_order_max')]" position="attributes">
+            <attribute name="t-if">nbSelected and forumReposicion.central</attribute>
+        </xpath>
+    </t>
+
+</templates>

@@ -5,7 +5,7 @@ import secrets
 import time
 
 from odoo import _, api, fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
 from odoo.fields import Command
 from odoo.osv import expression
 from odoo.tools import float_compare, float_is_zero, float_round
@@ -26,6 +26,17 @@ _REPORTE_ULTIMO = {}
 # {id de regla: 'sin_stock' | 'parcial'}: las dos clases salen de la misma agrupación, así que
 # calcularlas por separado sería recorrer dos veces las ~790 mil reglas candidatas.
 CACHE_NO_CUMPLIBLES = 'forum_reorder_origin.no_cumplibles'
+
+# Tope de cantidad por línea, compartido con el módulo del PDV (pos_forum_qty_tope, repo
+# retail-ecommerce). Es UN SOLO parámetro a propósito: el tope que bloquea una línea de venta
+# es el mismo que marca una regla con demanda imposible, porque las dos cosas nacen del mismo
+# error —un código de barras tecleado en una celda de cantidad—. Acá no se depende del módulo
+# del PDV: si no está instalado, se usa sólo el tope global.
+PARAM_TOPE_GLOBAL = 'forum_qty_tope.tope_global'
+# 10.000 y no 1.000: en 90 días hay 23 líneas de PDV legítimas por encima de 1.000 —las «Seña
+# de producto» y las prendas que se cobran con precio 1 y la cantidad haciendo de importe,
+# hasta 4.000— y ninguna por encima de 4.000 que no sea un código de barras. Ver el change_log.
+TOPE_GLOBAL_POR_DEFECTO = 10000.0
 
 
 class StockWarehouseOrderpoint(models.Model):
@@ -134,6 +145,129 @@ class StockWarehouseOrderpoint(models.Model):
         readonly=True,
         copy=False,
     )
+    forum_demanda_sospechosa = fields.Boolean(
+        string='Demanda sospechosa',
+        compute='_compute_forum_demanda_sospechosa',
+        search='_search_forum_demanda_sospechosa',
+        help='La cantidad a pedir supera el tope de cantidad del producto. No se bloquea: '
+             'qty_to_order es un campo calculado del core y el valor puede ser correcto '
+             'sobre un stock que no lo es. Se marca para poder encontrarlas y revisar de '
+             'dónde salió el número.',
+    )
+
+    # ------------------------------------------------------------------
+    # Tope de cantidad: un número por encima del cual el dato no es creíble
+    # ------------------------------------------------------------------
+
+    @api.model
+    def _forum_tope_global(self):
+        """Tope de cantidad por línea, en unidades. 0 lo desactiva."""
+        valor = self.env['ir.config_parameter'].sudo().get_param(
+            PARAM_TOPE_GLOBAL, TOPE_GLOBAL_POR_DEFECTO)
+        try:
+            return float(valor or 0.0)
+        except (TypeError, ValueError):
+            _logger.warning("%s no es un número: %r. Se usa el tope por defecto.",
+                            PARAM_TOPE_GLOBAL, valor)
+            return TOPE_GLOBAL_POR_DEFECTO
+
+    @api.model
+    def _forum_topes_por_plantilla(self):
+        """{id de plantilla: tope propio} para las plantillas que tienen uno.
+
+        El campo `forum_qty_tope` lo define el módulo del PDV (pos_forum_qty_tope). Se lee
+        por detección en caliente y no por `depends`: el control de reglas tiene que seguir
+        funcionando en una base sin PDV, y un módulo de inventario no puede depender de uno
+        de punto de venta.
+        """
+        Plantilla = self.env['product.template']
+        if 'forum_qty_tope' not in Plantilla._fields:
+            return {}
+        plantillas = Plantilla.sudo().with_context(active_test=False).search_read(
+            [('forum_qty_tope', '>', 0)], ['forum_qty_tope'])
+        return {p['id']: p['forum_qty_tope'] for p in plantillas}
+
+    def _forum_tope(self, topes_por_plantilla=None, tope_global=None):
+        """El tope que le corresponde a esta regla: el del producto, o el global."""
+        self.ensure_one()
+        if topes_por_plantilla is None:
+            topes_por_plantilla = self._forum_topes_por_plantilla()
+        if tope_global is None:
+            tope_global = self._forum_tope_global()
+        return topes_por_plantilla.get(self.product_id.product_tmpl_id.id) or tope_global
+
+    def _compute_forum_demanda_sospechosa(self):
+        topes = self._forum_topes_por_plantilla()
+        global_ = self._forum_tope_global()
+        for op in self:
+            tope = op._forum_tope(topes, global_)
+            op.forum_demanda_sospechosa = bool(tope) and op.qty_to_order > tope
+
+    def _search_forum_demanda_sospechosa(self, operator, value):
+        """Dominio sobre qty_to_order, que es una columna: el filtro no recorre nada.
+
+        Con topes por producto el dominio se abre en una rama por tope distinto. Hoy son
+        pocos productos (los insumos que se escanean sobre la celda de cantidad), así que el
+        dominio queda corto; si algún día fueran cientos, conviene un campo almacenado.
+        """
+        if operator not in ('=', '!='):
+            raise UserError(_('La demanda sospechosa sólo se puede filtrar por igualdad.'))
+        positivo = (operator == '=') == bool(value)
+        global_ = self._forum_tope_global()
+        topes = self._forum_topes_por_plantilla()
+        if not global_ and not topes:
+            # Sin tope configurado no hay nada sospechoso.
+            return [('id', '=', False)] if positivo else []
+
+        por_tope = {}
+        for tmpl_id, tope in topes.items():
+            por_tope.setdefault(tope, []).append(tmpl_id)
+        ramas = []
+        if global_:
+            dominio_global = [('qty_to_order', '>', global_)]
+            if topes:
+                dominio_global.append(
+                    ('product_id.product_tmpl_id', 'not in', list(topes)))
+            ramas.append(dominio_global)
+        for tope, tmpl_ids in por_tope.items():
+            ramas.append([('qty_to_order', '>', tope),
+                          ('product_id.product_tmpl_id', 'in', tmpl_ids)])
+        dominio = expression.OR(ramas) if ramas else [('id', '=', False)]
+        return dominio if positivo else ['!'] + dominio
+
+    @api.constrains('product_min_qty', 'product_max_qty')
+    def _check_forum_tope_cantidad(self):
+        """El mínimo y el máximo no pueden superar el tope: ésos sí los escribe una persona.
+
+        `qty_to_order` queda fuera a propósito: lo calcula el core a partir del stock, y un
+        stock roto da un número roto que no es culpa de quien ordena. Para ése está la marca
+        `forum_demanda_sospechosa`.
+        """
+        global_ = self._forum_tope_global()
+        topes = self._forum_topes_por_plantilla()
+        if not global_ and not topes:
+            return
+        for op in self:
+            tope = op._forum_tope(topes, global_)
+            if not tope:
+                continue
+            for campo, etiqueta in (('product_min_qty', _('mínimo')),
+                                    ('product_max_qty', _('máximo'))):
+                if op[campo] > tope:
+                    raise ValidationError(_(
+                        'El %(campo)s de la regla de %(producto)s en %(almacen)s es '
+                        '%(valor)s, y el tope de cantidad del producto es %(tope)s.\n\n'
+                        'Si el número salió de escanear un código de barras sobre la celda, '
+                        'corregilo. Si la cantidad es correcta, hay que subir el tope del '
+                        'producto o el tope general (parámetro %(parametro)s).'
+                    ) % {
+                        'campo': etiqueta,
+                        'producto': op.product_id.display_name,
+                        'almacen': op.warehouse_id.display_name or op.location_id.display_name,
+                        'valor': op[campo],
+                        'tope': tope,
+                        'parametro': PARAM_TOPE_GLOBAL,
+                    })
 
     @api.depends('qty_to_order', 'forum_demand_original')
     def _compute_forum_demand_effective(self):
@@ -161,9 +295,58 @@ class StockWarehouseOrderpoint(models.Model):
         con demanda efectiva en 0 queda fuera del agrupado de no cumplibles: el filtro
         «Reglas cumplibles» la mostraba con el origen sin stock y «Reponer» la rechazaba
         (Forum, 30-10-2026, Jean Slim Fit).
+
+        Y, desde la 17.0.2.9.0, un pronóstico negativo cuenta como cero (ver
+        `_forum_pronostico_negativo_vale_cero`).
         """
         super()._compute_qty_to_order()
+        self._forum_pronostico_negativo_vale_cero()
         self.env.add_to_compute(self._fields['forum_demand_effective'], self)
+
+    def _forum_pronostico_negativo_vale_cero(self):
+        """Reponer hasta el máximo, no hasta el máximo MÁS el agujero.
+
+        El core pide `max(mín, máx) − pronóstico`. Con el pronóstico en negativo eso suma el
+        faltante al pedido: una sucursal con −50 y máximo 20 pide 70. En Forum ese negativo
+        casi nunca es demanda: son 12.600 líneas de quant en rojo sobre 4.219 productos, y
+        las más grandes vienen de ventas con un código de barras tecleado en la cantidad.
+        Pedir el agujero es comprarle al CENTRO LOGISTICO un stock que nunca salió de la
+        sucursal. Decisión de Diego, 14/12/2026: el negativo vale cero para la demanda; el
+        ajuste físico del quant lo decide Forum aparte.
+
+        No se reimplementa el compute del core: se corrige después, y sólo las reglas con
+        pronóstico negativo. Con el pronóstico en cero o más, el resultado del core ya es el
+        correcto y no se toca.
+
+        El `super()` ya dejó `qty_forecast` en la caché (lo lee para decidir si hay algo que
+        pedir) y `_compute_qty` lo calcula en lote por contexto, así que acá no hay consultas
+        nuevas. La relectura cara del core —un `read` de `virtual_available` por regla, con
+        los días de visibilidad en el contexto— sólo se repite si la regla tiene días de
+        visibilidad, que en Forum son 0 en las 1.028.339.
+        """
+        for op in self:
+            if not op.product_id or not op.location_id:
+                continue
+            redondeo = op.product_uom.rounding
+            if float_compare(op.qty_forecast, 0.0, precision_rounding=redondeo) >= 0:
+                continue
+            pronostico = op.qty_forecast
+            if op.visibility_days:
+                contexto = op._get_product_context(visibility_days=op.visibility_days)
+                pronostico = (
+                    op.product_id.with_context(contexto).read(['virtual_available'])[0]
+                    ['virtual_available'] + op._quantity_in_progress()[op.id])
+                if float_compare(pronostico, 0.0, precision_rounding=redondeo) >= 0:
+                    continue
+            # Mismo cálculo del core con el pronóstico en cero: queda el objetivo pelado,
+            # redondeado hacia arriba al múltiplo igual que en stock_orderpoint.py:303-307.
+            cantidad = max(op.product_min_qty, op.product_max_qty)
+            resto = op.qty_multiple > 0.0 and cantidad % op.qty_multiple or 0.0
+            if (float_compare(resto, 0.0, precision_rounding=redondeo) > 0
+                    and float_compare(op.qty_multiple - resto, 0.0,
+                                      precision_rounding=redondeo) > 0):
+                cantidad += op.qty_multiple - resto
+            op.qty_to_order = cantidad
 
     def _forum_ajustar_al_maximo(self):
         """Lo mismo que hace el core con `force_to_max`, para hacerlo ANTES del control de

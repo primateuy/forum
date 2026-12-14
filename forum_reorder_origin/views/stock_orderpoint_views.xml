@@ -35,6 +35,8 @@
                 <field name="forum_demand_original" optional="hide" readonly="1"/>
                 <field name="forum_distribution_strategy" optional="show" readonly="1"/>
                 <field name="forum_distribution_date" optional="hide" readonly="1"/>
+                <field name="forum_demanda_sospechosa" optional="hide" readonly="1"
+                       widget="boolean_toggle"/>
             </xpath>
 
             <!-- Decoración warning en la fila cuando stock origen insuficiente -->
@@ -53,13 +55,25 @@
                         type="object"
                         class="o_replenish_buttons"
                         icon="fa-exclamation-triangle"
+                        groups="forum_reorder_origin.group_reposicion_central"
                         invisible="not origin_stock_warning"/>
                 <button name="%(action_forum_reorder_distribution)d"
                         string="Distribuir Stock Insuficiente"
                         type="action"
                         class="o_replenish_buttons"
                         icon="fa-random"
+                        groups="forum_reorder_origin.group_reposicion_central"
                         invisible="not origin_stock_warning"/>
+            </xpath>
+
+            <!-- Quién ordena: sólo logística central. La sucursal ve sus reglas y ajusta
+                 mínimo y máximo, pero los botones que generan transferencias desde el centro
+                 logístico no le aparecen (Fase 0, punto 0.9). -->
+            <xpath expr="//button[@name='action_replenish']" position="attributes">
+                <attribute name="groups">forum_reorder_origin.group_reposicion_central</attribute>
+            </xpath>
+            <xpath expr="//button[@name='action_replenish_auto']" position="attributes">
+                <attribute name="groups">forum_reorder_origin.group_reposicion_central</attribute>
             </xpath>
         </field>
     </record>
@@ -144,6 +158,13 @@
                         help="Reglas para las que no hay ninguna regla de abastecimiento que
                               llegue a su ubicación. Al ordenarlas fallan: hay que revisar las
                               rutas del producto o del almacén."/>
+                <filter string="Demanda sospechosa"
+                        name="filter_demanda_sospechosa"
+                        domain="[('forum_demanda_sospechosa', '=', True)]"
+                        help="La cantidad a pedir supera el tope de cantidad del producto.
+                              Casi siempre es un stock roto: una venta con un código de
+                              barras tecleado en la celda de cantidad deja el quant en rojo
+                              por miles de millones y la regla pide exactamente eso."/>
                 <filter string="Origen sin resolver"
                         name="filter_origin_unresolved"
                         domain="[('origin_warehouse_id', '=', False), ('qty_to_order', '&gt;', 0)]"
