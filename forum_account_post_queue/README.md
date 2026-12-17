@@ -41,7 +41,8 @@ registrando de a tandas, commiteando cada tanda.
 1. El usuario selecciona las facturas y usa **Registrar asientos**, como siempre.
 2. En vez del error aparece un aviso: *"N facturas quedaron en cola"*.
 3. Las facturas quedan en borrador marcadas **En cola**.
-4. Cada 10 minutos el cron registra una tanda y commitea. Lo que salió, salió.
+4. El cron registra de a una factura, commitea y emite su CFE, hasta agotar el
+   tiempo de la corrida. Si queda cola se re-dispara solo. Lo que salió, salió.
 5. Si una factura falla, queda marcada **Error al registrar** con el motivo en
    el chatter, y la cola sigue con las demás.
 
@@ -53,9 +54,11 @@ entra y la confirma.
 
 | Clave (`ir.config_parameter`) | Default | Qué controla |
 |---|---|---|
-| `forum.post_queue_max_lines` | 199 | Líneas de factura por tanda. Es el mismo número que el "Cantidad máxima de líneas" del punto de emisión: una factura de venta grande entra sola, varias chicas entran juntas. |
+| `forum.post_queue_max_lines` | 199 | Líneas de factura por tanda. Es el mismo número que el "Cantidad máxima de líneas" del punto de emisión: una factura de venta grande entra sola. Varias chicas entran juntas sólo si `forum.post_queue_max_moves` lo permite. |
+| `forum.post_queue_max_moves` | 1 | Facturas por tanda (0 o vacío = 1; para agrupar, poner un número mayor). La tanda es la unidad de commit y el CFE se emite después del commit: con 1, un corte a mitad de camino afecta como mucho a una factura (ticket 3655). |
 | `forum.post_queue_min_moves` | 2 | A partir de cuántas facturas seleccionadas se encola. Con 2, seleccionar una sola sigue registrando al instante. |
 | `forum.post_queue_max_lines_per_run` | 3000 | Tope por corrida del cron, para no pasarse del `limit_time_real`. Si queda cola, el cron se auto-dispara. |
+| `forum.post_queue_max_seconds_per_run` | 300 | Tope de segundos por corrida. No empieza una tanda que no entre (estima con la más larga de la corrida) y se re-dispara. Nunca usa más de la mitad de `limit_time_real_cron` (o `limit_time_real`): si Odoo mata el cron mientras emite un CFE, esa factura queda registrada y sin CFE (ticket 3655). Odoo cuenta ese límite sobre toda la pasada de crons de la base, así que es un margen, no una garantía. |
 
 ## Decisiones de diseño
 

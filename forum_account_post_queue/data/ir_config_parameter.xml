@@ -21,4 +21,19 @@
         <field name="key">forum.post_queue_max_lines_per_run</field>
         <field name="value">3000</field>
     </record>
+
+    <!-- Facturas por tanda (ticket 3655): con 1 se commitea y se emite el CFE
+         de a una, y un corte nunca deja varias registradas sin CFE. -->
+    <record id="param_post_queue_max_moves" model="ir.config_parameter">
+        <field name="key">forum.post_queue_max_moves</field>
+        <field name="value">1</field>
+    </record>
+
+    <!-- Tope de segundos por corrida del cron (ticket 3655): no empieza una
+         tanda que no entre, para que Odoo no mate el proceso emitiendo un CFE.
+         Nunca se usa mas de la mitad del limite real del cron. -->
+    <record id="param_post_queue_max_seconds_per_run" model="ir.config_parameter">
+        <field name="key">forum.post_queue_max_seconds_per_run</field>
+        <field name="value">300</field>
+    </record>
 </odoo>

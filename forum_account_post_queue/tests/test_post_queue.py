@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from odoo import Command, fields
 from odoo.tests import TransactionCase, tagged
+from odoo.tools import config
 
 
 @tagged("post_install", "-at_install")
@@ -69,6 +70,23 @@ class TestPostQueue(TransactionCase):
         cls.env["ir.config_parameter"].sudo().set_param(
             "forum.post_queue_min_moves", "2"
         )
+        # Que el resultado no dependa de lo guardado en la base ni del conf: se
+        # vacia la cola real (se deshace al terminar) y se fijan topes y limites.
+        cls.env["account.move"].search(
+            [("forum_post_queue_state", "=", "queued")]
+        )._forum_write_cola({"forum_post_queue_state": False})
+        for clave, valor in (
+            ("forum.post_queue_max_lines", "199"),
+            ("forum.post_queue_max_lines_per_run", "3000"),
+            ("forum.post_queue_max_seconds_per_run", "300"),
+            ("forum.post_queue_max_moves", "1"),
+        ):
+            cls.env["ir.config_parameter"].sudo().set_param(clave, valor)
+        limites = patch.dict(
+            config.options, {"limit_time_real_cron": 600, "limit_time_real": 120}
+        )
+        limites.start()
+        cls.addClassCleanup(limites.stop)
 
     # === Utilidades =======================================================
 
@@ -255,3 +273,120 @@ class TestPostQueue(TransactionCase):
             capturado.get("skip"),
             "el encolado tiene que escribir con skip_invoice_sync activo",
         )
+
+    # === Tope de tiempo por corrida (ticket 3655) ===========================
+
+    def _reloj_simulado(self, segundos_por_tanda):
+        """Reloj que avanza `segundos_por_tanda` cada vez que se registra una tanda."""
+        Move = type(self.env["account.move"])
+        reloj = {"t": 1000.0}
+        original = Move._forum_post_tanda
+
+        def tanda_lenta(recordset, tanda):
+            reloj["t"] += segundos_por_tanda
+            return original(recordset, tanda)
+
+        return (
+            patch.object(Move, "_forum_reloj", lambda recordset: reloj["t"]),
+            patch.object(Move, "_forum_post_tanda", tanda_lenta),
+        )
+
+    def _una_por_tanda(self):
+        self.env["ir.config_parameter"].sudo().set_param("forum.post_queue_max_moves", "1")
+
+    def test_12_corta_por_tiempo_y_redispara(self):
+        """5 tandas de 100 s con tope de 250 s: registra 2, deja 3 en cola y redispara.
+
+        Con 1 hecha van 100 s y la proxima (estimada en 100 s) termina a los 200:
+        entra. Con 2 hechas van 200 s y la tercera terminaria a los 300: no entra.
+        """
+        self._una_por_tanda()
+        self.env["ir.config_parameter"].sudo().set_param(
+            "forum.post_queue_max_seconds_per_run", "250"
+        )
+        facturas = self._factura() | self._factura() | self._factura() | self._factura() | self._factura()
+        self._registrar(facturas)
+        reloj, tanda = self._reloj_simulado(100)
+        Move = type(self.env["account.move"])
+        with reloj, tanda, patch.object(Move, "_forum_disparar_cron") as disparar:
+            self.env["account.move"]._forum_cron_post_queued()
+
+        self.assertEqual(facturas.mapped("state").count("posted"), 2)
+        quedan = facturas.filtered(lambda m: m.state == "draft")
+        self.assertEqual(len(quedan), 3)
+        self.assertEqual(set(quedan.mapped("forum_post_queue_state")), {"queued"})
+        disparar.assert_called_once()
+
+    def test_13_la_primera_tanda_siempre_corre(self):
+        """Aunque una sola tanda supere el tope, la corrida no queda trabada sin hacer nada."""
+        self._una_por_tanda()
+        self.env["ir.config_parameter"].sudo().set_param(
+            "forum.post_queue_max_seconds_per_run", "10"
+        )
+        facturas = self._factura() | self._factura()
+        self._registrar(facturas)
+        reloj, tanda = self._reloj_simulado(500)
+        Move = type(self.env["account.move"])
+        with reloj, tanda, patch.object(Move, "_forum_disparar_cron") as disparar:
+            self.env["account.move"]._forum_cron_post_queued()
+        disparar.assert_called_once()
+
+        self.assertEqual(facturas.mapped("state").count("posted"), 1)
+        self.assertEqual(facturas.filtered(lambda m: m.state == "draft").forum_post_queue_state, "queued")
+
+    def test_14_sin_tope_vencido_igual_que_antes(self):
+        """Con un reloj que no avanza, todo se registra en una corrida, como hoy."""
+        self._una_por_tanda()
+        facturas = self._factura() | self._factura() | self._factura() | self._factura()
+        self._registrar(facturas)
+        reloj, tanda = self._reloj_simulado(0)
+        with reloj, tanda:
+            self.env["account.move"]._forum_cron_post_queued()
+
+        self.assertEqual(set(facturas.mapped("state")), {"posted"})
+        self.assertFalse(any(facturas.mapped("forum_post_queue_state")))
+
+    def test_17_se_commitea_de_a_una_factura(self):
+        """Facturas chicas que entrarian juntas por lineas: una tanda (y un commit) cada una."""
+        facturas = self._factura() | self._factura() | self._factura()
+        self._registrar(facturas)
+        Move = type(self.env["account.move"])
+        original = Move._forum_post_tanda
+        tamanos = []
+
+        def espia(recordset, tanda):
+            tamanos.append(len(tanda))
+            return original(recordset, tanda)
+
+        with patch.object(Move, "_forum_post_tanda", espia):
+            self.env["account.move"]._forum_cron_post_queued()
+
+        self.assertEqual(tamanos, [1, 1, 1])
+        self.assertEqual(set(facturas.mapped("state")), {"posted"})
+
+    def test_15_tope_de_segundos_invalido_usa_el_default(self):
+        Move = self.env["account.move"]
+        with patch.dict(config.options, {"limit_time_real_cron": 0, "limit_time_real": 0}):
+            for valor in ("", "0", "-5", "abc"):
+                self.env["ir.config_parameter"].sudo().set_param(
+                    "forum.post_queue_max_seconds_per_run", valor
+                )
+                self.assertEqual(Move._forum_queue_max_segundos(), 300, valor)
+
+    def test_16_el_tope_no_pasa_la_mitad_del_limite_del_cron(self):
+        """Con el cron muerto a los 600 s, el tope efectivo es 300 aunque digan 1000."""
+        Move = self.env["account.move"]
+        self.env["ir.config_parameter"].sudo().set_param(
+            "forum.post_queue_max_seconds_per_run", "1000"
+        )
+        with patch.dict(config.options, {"limit_time_real_cron": 600, "limit_time_real": 120}):
+            self.assertEqual(Move._forum_queue_max_segundos(), 300)
+        # Sin limite propio del cron (-1) manda limit_time_real.
+        with patch.dict(config.options, {"limit_time_real_cron": -1, "limit_time_real": 120}):
+            self.assertEqual(Move._forum_queue_max_segundos(), 60)
+        # Cron en 0: tambien limit_time_real, que es lo que usa Odoo sin workers.
+        with patch.dict(config.options, {"limit_time_real_cron": 0, "limit_time_real": 120}):
+            self.assertEqual(Move._forum_queue_max_segundos(), 60)
+        # Sin limites (los dos en 0): el parametro tal cual.
+        with patch.dict(config.options, {"limit_time_real_cron": 0, "limit_time_real": 0}):
+            self.assertEqual(Move._forum_queue_max_segundos(), 1000)

@@ -1,7 +1,9 @@
 import logging
 import threading
+import time
 
 from odoo import _, api, fields, models
+from odoo.tools import config
 
 _logger = logging.getLogger(__name__)
 
@@ -16,9 +18,25 @@ PARAM_MIN_FACTURAS = "forum.post_queue_min_moves"
 # queda cola, el cron se auto-dispara y sigue enseguida.
 PARAM_MAX_LINEAS_CORRIDA = "forum.post_queue_max_lines_per_run"
 
+# Tope de SEGUNDOS por corrida del cron (ticket 3655). Odoo mata el proceso del
+# cron al llegar a limit_time_real_cron (600 s en support), y como el CFE se
+# emite en el postcommit de cada tanda, DENTRO de ese mismo proceso, la factura
+# que se estaba emitiendo quedaba registrada y sin CFE. Con este tope la corrida
+# no empieza una tanda que no entre y se re-dispara para seguir con lo que queda.
+PARAM_MAX_SEGUNDOS_CORRIDA = "forum.post_queue_max_seconds_per_run"
+# Tope de FACTURAS por tanda (ticket 3655). La tanda es la unidad de commit: con
+# varias facturas, un corte a mitad de las emisiones deja sin CFE a todas las que
+# faltaban, ya registradas. Con 1 se commitea y emite de a una.
+PARAM_MAX_FACTURAS = "forum.post_queue_max_moves"
+
 DEFAULT_MAX_LINEAS = 199
 DEFAULT_MIN_FACTURAS = 2
 DEFAULT_MAX_LINEAS_CORRIDA = 3000
+DEFAULT_MAX_SEGUNDOS_CORRIDA = 300
+DEFAULT_MAX_FACTURAS = 1
+# El tope nunca pasa de esta fraccion del limite real del cron: el resto es el
+# margen para la tanda en curso.
+FRACCION_LIMITE_CRON = 0.5
 
 CRON_XMLID = "forum_account_post_queue.ir_cron_post_queued"
 
@@ -74,6 +92,33 @@ class AccountMove(models.Model):
         except (TypeError, ValueError):
             return defecto
         return valor if valor > 0 else defecto
+
+    @api.model
+    def _forum_queue_max_segundos(self):
+        """Segundos que puede durar una corrida del cron antes de cortar.
+
+        Es el parametro, pero nunca mas que la mitad del limite real con que
+        Odoo mata al cron (`limit_time_real_cron`, o `limit_time_real` si aquel
+        no esta puesto). Con los dos en 0 no hay limite y vale el parametro.
+
+        Ojo: Odoo cuenta ese limite sobre TODA la pasada de crons de la base, no
+        solo sobre este. Lo que hayan gastado otros crons antes, en la misma
+        pasada, sale de la mitad que queda de margen.
+        """
+        tope = self._forum_queue_param(
+            PARAM_MAX_SEGUNDOS_CORRIDA, DEFAULT_MAX_SEGUNDOS_CORRIDA
+        )
+        limite = config.get("limit_time_real_cron") or 0
+        if limite <= 0:
+            limite = config.get("limit_time_real") or 0
+        if limite > 0:
+            tope = min(tope, int(limite * FRACCION_LIMITE_CRON))
+        return max(tope, 1)
+
+    @api.model
+    def _forum_reloj(self):
+        """Segundos de un reloj monotono. Separado para poder simularlo en tests."""
+        return time.monotonic()
 
     def _forum_queue_lineas(self):
         """Cantidad de lineas con la que esta factura pesa en la tanda.
@@ -170,7 +215,7 @@ class AccountMove(models.Model):
     # === Armado de tandas =================================================
 
     @api.model
-    def _forum_armar_tandas(self, moves, max_lineas):
+    def _forum_armar_tandas(self, moves, max_lineas, max_facturas=0):
         """Reparte las facturas en tandas que no pasen el tope de lineas.
 
         Primero separa por compania, por usuario que encolo y por el flag de
@@ -179,6 +224,7 @@ class AccountMove(models.Model):
 
         Dentro de cada grupo acumula hasta el tope. Una factura que por si sola
         ya lo supere va sola en su tanda: no se parte nunca una factura.
+        `max_facturas` limita ademas cuantas entran por tanda (0 = sin limite).
 
         :return: lista de (recordset, cantidad_de_lineas)
         """
@@ -197,7 +243,8 @@ class AccountMove(models.Model):
             lineas = 0
             for move in miembros:
                 n = move._forum_queue_lineas()
-                if actual and lineas + n > max_lineas:
+                llena = max_facturas and len(actual) >= max_facturas
+                if actual and (llena or lineas + n > max_lineas):
                     tandas.append((actual, lineas))
                     actual = self.browse()
                     lineas = 0
@@ -251,12 +298,16 @@ class AccountMove(models.Model):
         try:
             with self.env.cr.savepoint():
                 self._forum_post_moves(tanda)
-        except Exception:
+        except Exception as error_tanda:  # noqa: BLE001 - el cron no puede caerse
             _logger.warning(
-                "[cola de registro] fallo la tanda %s, reintento de a una",
-                tanda.ids, exc_info=True,
+                "[cola de registro] fallo la tanda %s%s",
+                tanda.ids, ", reintento de a una" if len(tanda) > 1 else "",
+                exc_info=True,
             )
-            for move in tanda:
+            if len(tanda) == 1:
+                # Reintentar lo mismo solo gasta tiempo de la corrida.
+                self._forum_marcar_error(tanda, error_tanda)
+            for move in tanda if len(tanda) > 1 else ():
                 try:
                     with self.env.cr.savepoint():
                         self._forum_post_moves(move)
@@ -322,10 +373,12 @@ class AccountMove(models.Model):
         asignan al registrar, asi que registrar desordenado dejaria los numeros
         desordenados respecto de las fechas.
         """
+        inicio = self._forum_reloj()
         max_lineas = self._forum_queue_param(PARAM_MAX_LINEAS, DEFAULT_MAX_LINEAS)
         tope_corrida = self._forum_queue_param(
             PARAM_MAX_LINEAS_CORRIDA, DEFAULT_MAX_LINEAS_CORRIDA
         )
+        tope_segundos = self._forum_queue_max_segundos()
 
         pendientes = self.search(
             [("forum_post_queue_state", "=", "queued"), ("state", "=", "draft")],
@@ -334,7 +387,8 @@ class AccountMove(models.Model):
         if not pendientes:
             return
 
-        tandas = self._forum_armar_tandas(pendientes, max_lineas)
+        max_facturas = self._forum_queue_param(PARAM_MAX_FACTURAS, DEFAULT_MAX_FACTURAS)
+        tandas = self._forum_armar_tandas(pendientes, max_lineas, max_facturas)
         _logger.info(
             "[cola de registro] %s facturas pendientes en %s tandas (tope %s lineas)",
             len(pendientes), len(tandas), max_lineas,
@@ -342,8 +396,23 @@ class AccountMove(models.Model):
 
         registradas = 0
         lineas_corrida = 0
+        # La tanda mas larga hasta ahora es la estimacion de la proxima. Una
+        # tanda incluye la emision del CFE de sus facturas (postcommit).
+        mayor_tanda = 0.0
+        hechas = 0
         for tanda, lineas in tandas:
+            transcurrido = self._forum_reloj() - inicio
+            if hechas and transcurrido + mayor_tanda > tope_segundos:
+                _logger.info(
+                    "[cola de registro] corte por tiempo: %.0f s de %s s, la proxima "
+                    "tanda estimada en %.0f s no entra",
+                    transcurrido, tope_segundos, mayor_tanda,
+                )
+                break
+            antes = self._forum_reloj()
             ok = self._forum_post_tanda(tanda)
+            mayor_tanda = max(mayor_tanda, self._forum_reloj() - antes)
+            hechas += 1
             registradas += len(ok)
             lineas_corrida += lineas
             if lineas_corrida >= tope_corrida:
