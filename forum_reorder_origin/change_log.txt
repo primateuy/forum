@@ -11,6 +11,121 @@ Versiones de referencia (22/08/2026):
                                               stock.warehouse.orderpoint con ads_qty)
 
 
+17.0.2.9.0 — saneamiento y controles (Fase 0) (14/12/2026)
+----------------------------------------------------------
+
+Primera fase de la spec de evolución del abastecimiento
+(Claude outputs/spec-abastecimiento/SPEC-Abastecimiento-FORUM.md). Lo que llega acá son los
+controles; los arreglos de datos viven en forum/tools/saneamiento_abastecimiento/.
+
+## La demanda se calcula sobre stock >= 0 (punto 0.8)
+
+El core pide `max(mínimo, máximo) − pronóstico`. Con el pronóstico en negativo eso SUMA el
+agujero al pedido: una sucursal con −50 y máximo 20 pide 70, no 20.
+
+En Forum ese negativo casi nunca es demanda. Son 12.600 líneas de quant en rojo sobre 4.219
+productos, y las más grandes vienen de ventas con un código de barras tecleado en la celda de
+cantidad: la regla de z_Faringol pedía 18.795.032.010.284 unidades de una bolsa, que es
+exactamente el quant en negativo cambiado de signo. Pedirle eso al CENTRO LOGISTICO es
+comprar un stock que nunca salió de la sucursal.
+
+Decisión de Diego, 14/12/2026: el pronóstico negativo vale CERO para la demanda. El ajuste
+físico del quant lo decide Forum aparte.
+
+### Cómo se implementó, y por qué así
+
+**Se llama al super() y después se corrige.** La alternativa era copiar el cuerpo del compute
+del core con el pronóstico acotado, pero eso lo deja clavado a la versión de hoy: cualquier
+corrección de Odoo en `_compute_qty_to_order` habría que mirarla a mano en cada actualización.
+Acá el core calcula lo suyo y `_forum_pronostico_negativo_vale_cero` reescribe SÓLO las reglas
+con pronóstico negativo. Con el pronóstico en cero o más, el valor del core ya es el correcto
+y no se toca.
+
+**Y no cuesta consultas nuevas.** El core, para decidir si hay algo que pedir, ya leyó
+`qty_forecast`, que `_compute_qty` calcula en lote agrupando por contexto. Al corregir se lee
+de la caché. La relectura cara del core —un `read` de `virtual_available` por regla, con los
+días de visibilidad en el contexto— sólo se repite si la regla tiene días de visibilidad, y en
+Forum son 0 en las 1.028.339 reglas (`purchase_visibility_days` = 0 en todas).
+
+El único trozo duplicado del core es el redondeo al múltiplo (stock_orderpoint.py:303-307),
+que son cuatro líneas y hay que repetirlas sí o sí.
+
+## Tope de cantidad (punto 0.7)
+
+Un número por encima del cual la cantidad deja de ser creíble. Sale de `product.template.
+forum_qty_tope` si el producto tiene uno propio, y si no del parámetro
+`forum_qty_tope.tope_global`.
+
+  * `_check_forum_tope_cantidad` BLOQUEA un mínimo o un máximo por encima del tope: ésos los
+    escribe una persona.
+  * `forum_demanda_sospechosa` sólo MARCA una cantidad a pedir por encima del tope, con su
+    filtro en la lista. No se bloquea porque `qty_to_order` lo calcula el core sobre el stock:
+    el número está bien, lo que está mal es el stock. Bloquearlo no arregla nada y rompe
+    «Ordenar».
+
+El campo y el parámetro los define `pos_forum_qty_tope` (repo retail-ecommerce), que es el que
+corta el problema donde nace: el PDV. **Este módulo no depende de aquél**: lee el parámetro
+siempre y el campo del producto sólo si existe (`'forum_qty_tope' in product.template._fields`).
+Un módulo de inventario no puede depender de uno de punto de venta, y el control de reglas
+tiene que seguir funcionando en una base sin PDV.
+
+### Por qué el tope por defecto es 10.000 y no 1.000
+
+La spec proponía 1.000. Medido sobre las 210.754 líneas de PDV de 90 días de Forum, un tope de
+1.000 rechazaría **23 ventas reales**: las «Seña de producto», que se cobran con precio
+unitario 1 y la cantidad haciendo de importe (hasta 4.000), y varias prendas cobradas igual
+(1.890, 1.612, 1.521). Entre 4.000 y 1.000.000 no hay ninguna línea que no sea un código de
+barras. Con 10.000 no se rechaza ninguna venta real y se ataja toda la familia de barras.
+
+Los escaneos a medias que quedan por debajo —1.365 y 4.865 unidades de una bolsa— se atajan
+con el tope propio del producto, que es para lo que está.
+
+## Quién repone (punto 0.9)
+
+Dos grupos nuevos en la categoría «Reposición», en escalera:
+
+  * **Reposición — sucursal**: ve sus reglas y ajusta mínimo y máximo.
+  * **Reposición — central**: todo lo anterior más ordenar, ordenar al máximo, automatizar y
+    distribuir. Implica «Reposición masiva».
+
+Los botones de fila (`action_replenish`, `action_replenish_auto`, «Verificar Stock Origen» y
+«Distribuir Stock Insuficiente») llevan `groups=`. Los de arriba de la lista —«Ordenar» y
+«Ordenar al máximo»— viven en un template OWL del core, no en la vista, así que no aceptan
+`groups=`: el controlador resuelve el grupo al arrancar y el template los esconde
+(orderpoint_list_buttons.xml). «Posponer» se deja: no genera movimientos.
+
+«Reposición masiva» se movió a la categoría técnica. Con tres grupos en la categoría visible,
+la ficha del usuario los muestra como un desplegable de tres posiciones, y ése no es un
+escalón de la misma escalera: es un permiso transversal.
+
+Qué cambia en la práctica: 44 usuarios de sucursal escribieron 34.765 reglas y cualquiera de
+ellos podía disparar transferencias desde el centro logístico.
+
+## Medido sobre o17_forum (14/12/2026)
+
+  * `-u` del módulo: 11 s, igual que antes del override.
+  * Recálculo de `qty_to_order` sobre 20.000 reglas: 22,2 s. El ajuste de Forum es
+    **0,08 s de esos, el 0,4 %**. No cuesta consultas nuevas: reusa el `qty_forecast` que el
+    core ya dejó en caché.
+  * Regla con pronóstico −50, mínimo 10 y máximo 20: pide **20** (el core daría 70).
+  * Mayor `qty_to_order` de toda la base: de **18.795.032.010.284** a **2.242**. Reglas por
+    encima de un millón: 19 → **0**. Por encima del tope: 21 → **0**, y las 21 eran de los
+    tres productos de bolsa.
+  * Botones de la lista, con un usuario de cada grupo: sucursal no ve Ordenar, Ordenar al
+    máximo, Automatizar, Verificar Stock Origen ni Distribuir; central ve los cinco. Los dos
+    ven Abrir producto.
+  * Grupos repartidos: 3 usuarios a central, 41 a sucursal.
+
+## Lo que NO entró acá
+
+Los arreglos de datos de la Fase 0 (las líneas de PDV con código de barras, las 30.731 reglas
+sin ruta, los listados de variantes sin cluster y de reglas con múltiplo 0) son scripts, no
+módulo: forum/tools/saneamiento_abastecimiento/. Tienen ensayo y reporte, y por defecto no
+guardan nada.
+
+El múltiplo único (Fase 1), el histórico de venta (Fase 2) y lo demás, en sus fases.
+
+
 17.0.2.8.0 — el faltante, visto por grupo y separado por motivo (11/12/2026)
 ----------------------------------------------------------------------------
 

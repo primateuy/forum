@@ -1,7 +1,7 @@
 /** @odoo-module **/
 
 /**
- * Dos cosas que el «Ordenar» del core no contempla en Forum.
+ * Tres cosas que el «Ordenar» del core no contempla en Forum.
  *
  * 1. Con «seleccionar todo» manda el DOMINIO de la lista, no los ids. El core pide los ids
  *    seleccionados (`getSelectedResIds`), que con la selección por dominio se cortan en
@@ -12,12 +12,31 @@
  *    core abre la acción y acto seguido reemplaza la acción de fondo
  *    (`replaceCurrentAction`), lo que se lleva puesto el diálogo recién abierto. Acá la
  *    lista se recarga recién cuando el diálogo se cierra.
+ *
+ * 3. Ordenar es de logística central. Los botones «Ordenar» y «Ordenar al máximo» viven en
+ *    un template OWL, no en la vista, así que no se pueden recortar con `groups=`: el grupo
+ *    se resuelve acá y el template los esconde. El recorte de verdad está en el servidor
+ *    (los botones de fila llevan `groups=` y el modelo controla el permiso); esto es para
+ *    que la sucursal no vea un botón que no le corresponde.
  */
 
 import { patch } from "@web/core/utils/patch";
+import { useService } from "@web/core/utils/hooks";
 import { StockOrderpointListController } from "@stock/views/stock_orderpoint_list_controller";
+import { onWillStart, useState } from "@odoo/owl";
 
 patch(StockOrderpointListController.prototype, {
+    setup() {
+        super.setup(...arguments);
+        this.forumReposicion = useState({ central: false });
+        const userService = useService("user");
+        onWillStart(async () => {
+            this.forumReposicion.central = await userService.hasGroup(
+                "forum_reorder_origin.group_reposicion_central"
+            );
+        });
+    },
+
     async onClickOrder(force_to_max) {
         const recargar = () =>
             this.actionService.doAction("stock.action_replenishment", {
