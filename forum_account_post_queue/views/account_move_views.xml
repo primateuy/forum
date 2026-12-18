@@ -65,6 +65,11 @@
                     decoration-info="forum_post_queue_state == 'queued'"
                     decoration-danger="forum_post_queue_state == 'error'"
                 />
+                <field
+                    name="forum_post_queue_cfe_pendiente"
+                    string="CFE pendiente de la cola"
+                    optional="hide"
+                />
             </xpath>
         </field>
     </record>
@@ -85,6 +90,15 @@
                     name="forum_post_error"
                     string="Con error al registrar"
                     domain="[('forum_post_queue_state', '=', 'error')]"
+                />
+                <!-- El comprobante quedó registrado, pero su CFE no se llegó a
+                     emitir: pasa cuando el servidor corta la tarea mientras se
+                     estaba armando. Se emite con el botón «Emitir CFE» de cada
+                     uno. -->
+                <filter
+                    name="forum_post_queue_cfe_pendiente"
+                    string="Registradas por la cola con CFE pendiente"
+                    domain="[('forum_post_queue_cfe_pendiente', '=', True)]"
                 />
             </xpath>
         </field>
