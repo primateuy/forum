@@ -60,8 +60,6 @@ class IrUiView(models.Model):
         field_security = self.env['generic.security.restriction.field'].sudo().search(
             [('model_id', '=', model.id), ('field_name', '=', field_name)])
 
-        if field_security:
-            self.env.registry.clear_cache()
         if not self.env.user.groups_id & field_security.group_ids:
             return result
 

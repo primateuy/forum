@@ -1,6 +1,6 @@
 {
     "name": "Generic Security Restriction",
-    "version": "17.0.0.29.0",
+    "version": "17.0.0.30.0",
     "author": "Center of Research and Development",
     "website": "https://crnd.pro",
     "license": 'OPL-1',

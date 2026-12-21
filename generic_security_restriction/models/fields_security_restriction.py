@@ -41,7 +41,21 @@ class FieldSecurity(models.Model):
                 rec.set_no_quick_create = False
                 rec.set_no_create_edit = False
 
+    # Las vistas post-procesadas viven en el caché 'templates' (ver
+    # `_get_view_cache` en base). Una restricción nueva, editada o borrada
+    # cambia cómo se procesa la vista: hay que vaciar ese caché, y sólo ahí.
     @api.model_create_multi
     def create(self, vals_lict):
-        self.env['ir.ui.view'].clear_caches()
-        return super(FieldSecurity, self).create(vals_lict)
+        records = super(FieldSecurity, self).create(vals_lict)
+        self.env.registry.clear_cache('templates')
+        return records
+
+    def write(self, vals):
+        res = super(FieldSecurity, self).write(vals)
+        self.env.registry.clear_cache('templates')
+        return res
+
+    def unlink(self):
+        res = super(FieldSecurity, self).unlink()
+        self.env.registry.clear_cache('templates')
+        return res

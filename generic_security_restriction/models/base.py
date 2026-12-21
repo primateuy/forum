@@ -15,9 +15,6 @@ class Base(models.AbstractModel):
             views=views, options=options)
 
         if self._uid == SUPERUSER_ID:
-            # This cache clear is needed here, because the method
-            # '_postprocess_tag_field' not triggered
-            self.env.registry.clear_cache('templates')
             return res
 
         for view in res['views']:
@@ -78,7 +75,24 @@ class Base(models.AbstractModel):
                         new_related_actions += [act]
                 res['views'][view]['toolbar']['relate'] = new_related_actions
 
-        # This cache clear is needed here, because the method
-        # '_postprocess_tag_field' not triggered
-        self.env.registry.clear_cache('templates')
         return res
+
+    @api.model
+    def _get_view_cache_key(self, view_id=None, view_type='form', **options):
+        """Separa el caché de vistas por los grupos del usuario.
+
+        Las restricciones de campos y de botones de estadística se aplican al
+        post-procesar la vista y dependen de los grupos del usuario
+        (`_postprocess_tag_field`, `_postprocess_tag_button` en ir.ui.view). Con
+        la clave estándar, la vista ya procesada para un usuario se le servía a
+        otro con grupos distintos.
+
+        🔴 Antes eso se resolvía vaciando el caché 'templates' en cada
+        `get_views`: cada vez que alguien abría una pantalla del backend, los 9
+        workers tenían que recompilar todas las vistas y plantillas QWeb (medido
+        en producción el 19-12-2026: entre 80 y 160 vaciados por hora). Con los
+        grupos en la clave, cada combinación de grupos tiene su propia vista
+        cacheada y no hace falta vaciar nada al leerla.
+        """
+        key = super()._get_view_cache_key(view_id, view_type, **options)
+        return key + (tuple(sorted(self.env.user.groups_id.ids)),)
