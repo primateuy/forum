@@ -1,23 +1,54 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
 
-    <!-- Categoría propia: con un solo grupo, la ficha del usuario lo muestra como una casilla.
-         En la categoría de Inventario se mezclaría con el desplegable Usuario/Administrador. -->
+    <!-- Categoría propia: en la de Inventario se mezclaría con el desplegable
+         Usuario/Administrador. Desde la 17.0.2.9.0 tiene DOS grupos en escalera —sucursal y
+         central—, así que la ficha del usuario la muestra como un desplegable de dos
+         posiciones. «Reposición masiva» se movió a la categoría técnica para no agregarle una
+         tercera posición que no es un escalón de esa misma escalera. -->
     <record id="module_category_reposicion" model="ir.module.category">
         <field name="name">Reposición</field>
         <field name="sequence">40</field>
     </record>
 
     <!-- Quién puede reponer en segundo plano (más reglas que el umbral) y ver los procesos.
-         Se asigna a mano: un administrador de inventario sin este grupo sigue ordenando hasta
-         el umbral, como siempre. -->
+         Lo implica «Reposición central»; se puede seguir asignando suelto a alguien que no
+         repone pero necesita ver los procesos. -->
     <record id="group_reposicion_masiva" model="res.groups">
         <field name="name">Reposición masiva</field>
-        <field name="category_id" ref="module_category_reposicion"/>
+        <field name="category_id" ref="base.module_category_hidden"/>
         <field name="implied_ids" eval="[(4, ref('stock.group_stock_user'))]"/>
         <field name="users" eval="[(4, ref('base.user_root')), (4, ref('base.user_admin'))]"/>
         <field name="comment">Ordenar más reglas que el umbral (reposición en segundo plano) y ver el menú
             Procesos de reposición.</field>
+    </record>
+
+    <!-- ================================================================
+         Quién repone (Fase 0, punto 0.9)
+
+         En Forum reponen Eduardo o Mathías, desde el centro logístico. La sucursal mira sus
+         reglas y ajusta su mínimo y su máximo —dentro del tope de cantidad del producto, que
+         controla _check_forum_tope_cantidad—, pero NO ordena: sin eso, 44 usuarios de
+         sucursal tocaron 34.765 reglas y cualquiera podía disparar transferencias desde POLO.
+
+         La escalera es sucursal ⊂ central: quien es central puede todo lo de sucursal.
+         ================================================================ -->
+    <record id="group_reposicion_sucursal" model="res.groups">
+        <field name="name">Reposición — sucursal</field>
+        <field name="category_id" ref="module_category_reposicion"/>
+        <field name="implied_ids" eval="[(4, ref('stock.group_stock_user'))]"/>
+        <field name="comment">Ver las reglas de reabastecimiento de su sucursal y ajustar mínimo y máximo.
+            NO puede ordenar, automatizar ni distribuir: eso lo hace logística central.</field>
+    </record>
+
+    <record id="group_reposicion_central" model="res.groups">
+        <field name="name">Reposición — central</field>
+        <field name="category_id" ref="module_category_reposicion"/>
+        <field name="implied_ids" eval="[(4, ref('group_reposicion_sucursal')),
+                                         (4, ref('group_reposicion_masiva'))]"/>
+        <field name="users" eval="[(4, ref('base.user_root')), (4, ref('base.user_admin'))]"/>
+        <field name="comment">Ordenar, ordenar al máximo, automatizar y distribuir stock insuficiente, además
+            de todo lo de sucursal.</field>
     </record>
 
     <record id="forum_reposicion_proceso_rule_company" model="ir.rule">

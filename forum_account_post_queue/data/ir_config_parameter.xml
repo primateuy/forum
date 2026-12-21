@@ -1,13 +1,5 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <odoo noupdate="1">
-    <!-- Tope de lineas por tanda. 199 es el mismo numero que el "Cantidad
-         maxima de lineas" del punto de emision: una factura de venta grande
-         entra sola en su tanda, y varias chicas entran juntas. -->
-    <record id="param_post_queue_max_lines" model="ir.config_parameter">
-        <field name="key">forum.post_queue_max_lines</field>
-        <field name="value">199</field>
-    </record>
-
     <!-- A partir de cuantas facturas seleccionadas se encola. Con 2,
          seleccionar una sola sigue registrando en el momento. -->
     <record id="param_post_queue_min_moves" model="ir.config_parameter">
@@ -15,25 +7,38 @@
         <field name="value">2</field>
     </record>
 
-    <!-- Tope de lineas por corrida del cron, para no pasarse del
-         limit_time_real. Si queda cola, el cron se auto-dispara. -->
-    <record id="param_post_queue_max_lines_per_run" model="ir.config_parameter">
-        <field name="key">forum.post_queue_max_lines_per_run</field>
-        <field name="value">3000</field>
-    </record>
-
-    <!-- Facturas por tanda (ticket 3655): con 1 se commitea y se emite el CFE
-         de a una, y un corte nunca deja varias registradas sin CFE. -->
-    <record id="param_post_queue_max_moves" model="ir.config_parameter">
-        <field name="key">forum.post_queue_max_moves</field>
-        <field name="value">1</field>
-    </record>
-
-    <!-- Tope de segundos por corrida del cron (ticket 3655): no empieza una
-         tanda que no entre, para que Odoo no mate el proceso emitiendo un CFE.
-         Nunca se usa mas de la mitad del limite real del cron. -->
+    <!-- Segundos que la cola se permite gastar en una corrida del cron. En 0
+         se calcula solo: el 70% del límite que el servidor le pone a la pasada
+         de crons (`limit_time_real_cron`, o `limit_time_real`), y 420 s si el
+         servidor no tiene límite. Se pone un número acá sólo para forzar un
+         valor distinto del automático. -->
     <record id="param_post_queue_max_seconds_per_run" model="ir.config_parameter">
         <field name="key">forum.post_queue_max_seconds_per_run</field>
+        <field name="value">0</field>
+    </record>
+
+    <!-- Cuánto se supone que tarda registrar un comprobante que emite CFE,
+         mientras la corrida no haya medido ninguno de verdad. Con 300 y el
+         presupuesto automático de una ventana de 600 s, entra uno por corrida:
+         es a propósito, porque armar y enviar un CFE grande tarda 3 a 4
+         minutos y dos no entran con margen. -->
+    <record id="param_post_queue_secs_per_move_cfe" model="ir.config_parameter">
+        <field name="key">forum.post_queue_secs_per_move_cfe</field>
         <field name="value">300</field>
+    </record>
+
+    <!-- Lo mismo para los comprobantes que no emiten CFE (facturas de
+         proveedor, asientos): sólo vale para el primero de la corrida, después
+         manda lo que se midió. -->
+    <record id="param_post_queue_secs_per_move" model="ir.config_parameter">
+        <field name="key">forum.post_queue_secs_per_move</field>
+        <field name="value">30</field>
+    </record>
+
+    <!-- Días hacia atrás que mira el barrido que marca los comprobantes que la
+         cola registró y quedaron con el CFE sin emitir. -->
+    <record id="param_post_queue_cfe_check_days" model="ir.config_parameter">
+        <field name="key">forum.post_queue_cfe_check_days</field>
+        <field name="value">7</field>
     </record>
 </odoo>

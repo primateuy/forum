@@ -4,7 +4,7 @@
     "category": "Accounting",
     "author": "PrimateUY",
     "license": "LGPL-3",
-    "summary": "Registrar facturas en lote en segundo plano, de a tandas",
+    "summary": "Registrar facturas en lote en segundo plano, de a una",
     "description": """
 Registrar muchas facturas juntas desde la lista revienta con un
 ``RecursionError`` del core de Odoo 17: la recursion que dispara el calculo de
@@ -12,9 +12,14 @@ Registrar muchas facturas juntas desde la lista revienta con un
 pasa del limite de Python.
 
 Este modulo no postea en el momento: deja las facturas **en cola** y un cron las
-va registrando de a tandas acotadas por cantidad de lineas, commiteando cada
-tanda. El usuario no espera, y lo que salio queda guardado aunque una tanda
-posterior falle.
+va registrando **de a una**, commiteando cada una. El usuario no espera, y lo
+que salio queda guardado aunque la siguiente falle.
+
+La corrida del cron tiene presupuesto de tiempo: antes de arrancar cada
+comprobante mira si entra en lo que queda de la ventana que el servidor le da a
+la pasada de crons, y si no entra corta y se auto-dispara para seguir. Sin eso
+el servidor mata la tarea sin aviso y el comprobante que estaba emitiendo su CFE
+queda registrado con el CFE a medio armar.
 
 Confirmar una factura sola desde su formulario sigue funcionando exactamente
 igual que siempre, y la saca de la cola automaticamente.

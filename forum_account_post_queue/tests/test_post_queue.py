@@ -3,8 +3,9 @@
 
 Lo que importa verificar es que la cola no cambie el resultado contable: las
 mismas facturas que hoy se registran a mano tienen que terminar registradas
-igual, solo que mas tarde y de a tandas. Y que un problema en una factura no se
-lleve puestas a las demas.
+igual, solo que mas tarde y de a una. Que un problema en una factura no se lleve
+puestas a las demas. Y que la corrida se corte sola por tiempo antes de que la
+corte el servidor, que es lo unico que no deja aviso cuando pasa.
 """
 
 from datetime import timedelta
@@ -13,6 +14,8 @@ from unittest.mock import patch
 from odoo import Command, fields
 from odoo.tests import TransactionCase, tagged
 from odoo.tools import config
+
+from ..models.account_move import CRON_XMLID, PRESUPUESTO_SIN_LIMITE
 
 
 @tagged("post_install", "-at_install")
@@ -70,23 +73,6 @@ class TestPostQueue(TransactionCase):
         cls.env["ir.config_parameter"].sudo().set_param(
             "forum.post_queue_min_moves", "2"
         )
-        # Que el resultado no dependa de lo guardado en la base ni del conf: se
-        # vacia la cola real (se deshace al terminar) y se fijan topes y limites.
-        cls.env["account.move"].search(
-            [("forum_post_queue_state", "=", "queued")]
-        )._forum_write_cola({"forum_post_queue_state": False})
-        for clave, valor in (
-            ("forum.post_queue_max_lines", "199"),
-            ("forum.post_queue_max_lines_per_run", "3000"),
-            ("forum.post_queue_max_seconds_per_run", "300"),
-            ("forum.post_queue_max_moves", "1"),
-        ):
-            cls.env["ir.config_parameter"].sudo().set_param(clave, valor)
-        limites = patch.dict(
-            config.options, {"limit_time_real_cron": 600, "limit_time_real": 120}
-        )
-        limites.start()
-        cls.addClassCleanup(limites.stop)
 
     # === Utilidades =======================================================
 
@@ -121,6 +107,13 @@ class TestPostQueue(TransactionCase):
             .create({"force_post": force_post})
         )
         return wizard.validate_move()
+
+    def _param(self, clave, valor):
+        self.env["ir.config_parameter"].sudo().set_param(clave, valor)
+
+    def _disparos_del_cron(self):
+        cron = self.env.ref(CRON_XMLID)
+        return self.env["ir.cron.trigger"].search_count([("cron_id", "=", cron.id)])
 
     # === Pruebas ==========================================================
 
@@ -163,19 +156,40 @@ class TestPostQueue(TransactionCase):
         self.assertFalse(elegida.forum_post_queue_state)
         self.assertEqual(facturas[1].forum_post_queue_state, "queued")
 
-    def test_05_las_tandas_respetan_el_tope(self):
-        """Ninguna tanda supera el tope, y ninguna factura se parte en dos."""
-        facturas = self._factura(lineas=3) | self._factura(lineas=3) | self._factura(lineas=3)
+    def test_05_el_presupuesto_corta_pero_la_primera_siempre_corre(self):
+        """La corrida se corta antes de arrancar lo que no entra en el tiempo.
+
+        Es el caso del 15-12-2026: con 3 a 4 minutos por comprobante y una
+        ventana de 10, entraban dos y la tercera quedaba a medio emitir cuando
+        el servidor mataba la tarea. Con el presupuesto, lo que no entra no se
+        arranca y queda para la proxima vuelta.
+
+        La primera corre igual aunque no entre: si no, una cola cuyo
+        comprobante mas caro no entre nunca no avanzaria jamas.
+        """
+        facturas = self._factura() | self._factura() | self._factura()
         self._registrar(facturas)
+        self._param("forum.post_queue_max_seconds_per_run", "1")
+        disparos = self._disparos_del_cron()
 
-        tandas = self.env["account.move"]._forum_armar_tandas(facturas, 6)
+        with patch.object(
+            type(self.env["account.move"]),
+            "_forum_estimado",
+            lambda *args, **kwargs: 1000,
+        ):
+            self.env["account.move"]._forum_cron_post_queued()
 
-        self.assertEqual([len(t) for t, _n in tandas], [2, 1])
-        self.assertTrue(all(lineas <= 6 for _t, lineas in tandas))
-        repartidas = self.env["account.move"].browse()
-        for tanda, _lineas in tandas:
-            repartidas |= tanda
-        self.assertEqual(repartidas, facturas)
+        posteadas = facturas.filtered(lambda m: m.state == "posted")
+        self.assertEqual(len(posteadas), 1, "solo la primera tenia que entrar")
+        self.assertEqual(
+            set((facturas - posteadas).mapped("forum_post_queue_state")),
+            {"queued"},
+            "las que no entraron tienen que quedar en cola, no perdidas",
+        )
+        self.assertGreater(
+            self._disparos_del_cron(), disparos,
+            "al cortar por tiempo el cron tiene que pedir otra vuelta",
+        )
 
     def test_06_una_factura_con_error_no_frena_a_las_demas(self):
         """La que falla queda marcada con el motivo; el resto se registra igual."""
@@ -184,18 +198,16 @@ class TestPostQueue(TransactionCase):
         facturas = buenas | mala
         self._registrar(facturas)
 
-        original = type(self.env["account.move"])._forum_post_moves
+        original = type(self.env["account.move"])._forum_post_move
 
-        def falla_en_la_mala(self_model, moves):
-            if mala.id in moves.ids:
+        def falla_en_la_mala(self_model, move):
+            if move.id == mala.id:
                 raise ValueError("fallo simulado de la prueba")
-            return original(self_model, moves)
+            return original(self_model, move)
 
         with patch.object(
-            type(self.env["account.move"]), "_forum_post_moves", falla_en_la_mala
+            type(self.env["account.move"]), "_forum_post_move", falla_en_la_mala
         ):
-            # Tope de 1 linea por tanda no alcanza para aislarla: el reintento de
-            # a una es el camino que tiene que marcarla sin voltear al resto.
             self.env["account.move"]._forum_cron_post_queued()
 
         self.assertEqual(set(buenas.mapped("state")), {"posted"})
@@ -274,119 +286,108 @@ class TestPostQueue(TransactionCase):
             "el encolado tiene que escribir con skip_invoice_sync activo",
         )
 
-    # === Tope de tiempo por corrida (ticket 3655) ===========================
+    def test_12_el_estimado_usa_lo_medido_y_separa_el_cfe(self):
+        """Mientras no haya medicion propia vale el parametro, y cada clase
+        tiene el suyo: entre emitir un CFE y no emitirlo hay minutos de
+        diferencia, asi que medir una no dice nada de la otra."""
+        AccountMove = self.env["account.move"]
+        self._param("forum.post_queue_secs_per_move", "30")
+        self._param("forum.post_queue_secs_per_move_cfe", "300")
 
-    def _reloj_simulado(self, segundos_por_tanda):
-        """Reloj que avanza `segundos_por_tanda` cada vez que se registra una tanda."""
-        Move = type(self.env["account.move"])
-        reloj = {"t": 1000.0}
-        original = Move._forum_post_tanda
+        self.assertEqual(AccountMove._forum_estimado(False, {}), 30)
+        self.assertEqual(AccountMove._forum_estimado(True, {}), 300)
 
-        def tanda_lenta(recordset, tanda):
-            reloj["t"] += segundos_por_tanda
-            return original(recordset, tanda)
+        medido = {False: 2.5}
+        self.assertEqual(AccountMove._forum_estimado(False, medido), 2.5)
+        self.assertEqual(AccountMove._forum_estimado(True, medido), 300)
 
-        return (
-            patch.object(Move, "_forum_reloj", lambda recordset: reloj["t"]),
-            patch.object(Move, "_forum_post_tanda", tanda_lenta),
-        )
+    def test_13_el_presupuesto_sale_del_limite_del_servidor(self):
+        """En 0, el presupuesto es el 70% de la ventana que da el servidor."""
+        AccountMove = self.env["account.move"]
+        self._param("forum.post_queue_max_seconds_per_run", "0")
 
-    def _una_por_tanda(self):
-        self.env["ir.config_parameter"].sudo().set_param("forum.post_queue_max_moves", "1")
+        with patch.dict(
+            config.options, {"limit_time_real_cron": 600, "limit_time_real": 120}
+        ):
+            self.assertEqual(AccountMove._forum_presupuesto_corrida(), 420)
+        # -1 es el default del servidor y significa "usa limit_time_real"
+        with patch.dict(
+            config.options, {"limit_time_real_cron": -1, "limit_time_real": 120}
+        ):
+            self.assertEqual(AccountMove._forum_presupuesto_corrida(), 84)
+        with patch.dict(
+            config.options, {"limit_time_real_cron": 0, "limit_time_real": 0}
+        ):
+            self.assertEqual(
+                AccountMove._forum_presupuesto_corrida(), PRESUPUESTO_SIN_LIMITE
+            )
 
-    def test_12_corta_por_tiempo_y_redispara(self):
-        """5 tandas de 100 s con tope de 250 s: registra 2, deja 3 en cola y redispara.
+        self._param("forum.post_queue_max_seconds_per_run", "90")
+        with patch.dict(
+            config.options, {"limit_time_real_cron": 600, "limit_time_real": 120}
+        ):
+            self.assertEqual(AccountMove._forum_presupuesto_corrida(), 90)
 
-        Con 1 hecha van 100 s y la proxima (estimada en 100 s) termina a los 200:
-        entra. Con 2 hechas van 200 s y la tercera terminaria a los 300: no entra.
-        """
-        self._una_por_tanda()
-        self.env["ir.config_parameter"].sudo().set_param(
-            "forum.post_queue_max_seconds_per_run", "250"
-        )
-        facturas = self._factura() | self._factura() | self._factura() | self._factura() | self._factura()
-        self._registrar(facturas)
-        reloj, tanda = self._reloj_simulado(100)
-        Move = type(self.env["account.move"])
-        with reloj, tanda, patch.object(Move, "_forum_disparar_cron") as disparar:
-            self.env["account.move"]._forum_cron_post_queued()
-
-        self.assertEqual(facturas.mapped("state").count("posted"), 2)
-        quedan = facturas.filtered(lambda m: m.state == "draft")
-        self.assertEqual(len(quedan), 3)
-        self.assertEqual(set(quedan.mapped("forum_post_queue_state")), {"queued"})
-        disparar.assert_called_once()
-
-    def test_13_la_primera_tanda_siempre_corre(self):
-        """Aunque una sola tanda supere el tope, la corrida no queda trabada sin hacer nada."""
-        self._una_por_tanda()
-        self.env["ir.config_parameter"].sudo().set_param(
-            "forum.post_queue_max_seconds_per_run", "10"
-        )
+    def test_14_la_cola_sella_solo_lo_que_registra_ella(self):
+        """El sello es por donde el barrido encuentra despues lo que quedo con
+        el CFE pendiente: lo que confirmo el usuario no es asunto de la cola."""
         facturas = self._factura() | self._factura()
         self._registrar(facturas)
-        reloj, tanda = self._reloj_simulado(500)
-        Move = type(self.env["account.move"])
-        with reloj, tanda, patch.object(Move, "_forum_disparar_cron") as disparar:
-            self.env["account.move"]._forum_cron_post_queued()
-        disparar.assert_called_once()
+        a_mano = facturas[0]
+        a_mano.action_post()
 
-        self.assertEqual(facturas.mapped("state").count("posted"), 1)
-        self.assertEqual(facturas.filtered(lambda m: m.state == "draft").forum_post_queue_state, "queued")
+        self.env["account.move"]._forum_cron_post_queued()
 
-    def test_14_sin_tope_vencido_igual_que_antes(self):
-        """Con un reloj que no avanza, todo se registra en una corrida, como hoy."""
-        self._una_por_tanda()
-        facturas = self._factura() | self._factura() | self._factura() | self._factura()
+        self.assertFalse(a_mano.forum_post_queue_posted_at)
+        self.assertTrue(facturas[1].forum_post_queue_posted_at)
+
+    def test_15_el_barrido_no_marca_lo_que_no_debe_emitir(self):
+        """Sin localizacion instalada el barrido no hace nada; con ella, un
+        diario sin facturacion electronica no deja ningun CFE debiendo."""
+        facturas = self._factura() | self._factura()
         self._registrar(facturas)
-        reloj, tanda = self._reloj_simulado(0)
-        with reloj, tanda:
-            self.env["account.move"]._forum_cron_post_queued()
+        self.env["account.move"]._forum_cron_post_queued()
 
-        self.assertEqual(set(facturas.mapped("state")), {"posted"})
-        self.assertFalse(any(facturas.mapped("forum_post_queue_state")))
+        pendientes = self.env["account.move"]._forum_barrer_cfe_pendientes()
 
-    def test_17_se_commitea_de_a_una_factura(self):
-        """Facturas chicas que entrarian juntas por lineas: una tanda (y un commit) cada una."""
-        facturas = self._factura() | self._factura() | self._factura()
+        self.assertFalse(pendientes)
+        self.assertFalse(any(facturas.mapped("forum_post_queue_cfe_pendiente")))
+
+    def test_16_el_barrido_marca_el_cfe_que_quedo_sin_emitir(self):
+        """Lo unico que el presupuesto no puede evitar del todo: si el servidor
+        corta mientras corre el postcommit, el comprobante queda registrado con
+        el CFE sin emitir y fuera de la cola. Tiene que quedar marcado, y la
+        marca tiene que irse sola cuando el CFE finalmente se emite."""
+        AccountMove = self.env["account.move"]
+        if "uy_cfe_pendiente" not in AccountMove._fields:
+            self.skipTest("sin la localizacion uruguaya no hay CFE que deber")
+
+        facturas = self._factura() | self._factura()
         self._registrar(facturas)
-        Move = type(self.env["account.move"])
-        original = Move._forum_post_tanda
-        tamanos = []
+        AccountMove._forum_cron_post_queued()
+        victima = facturas[0]
 
-        def espia(recordset, tanda):
-            tamanos.append(len(tanda))
-            return original(recordset, tanda)
+        def pendiente_solo_la_victima(recordset):
+            for move in recordset:
+                move.uy_cfe_pendiente = move.id == victima.id
 
-        with patch.object(Move, "_forum_post_tanda", espia):
-            self.env["account.move"]._forum_cron_post_queued()
+        facturas.invalidate_recordset()
+        with patch.object(
+            type(AccountMove), "_compute_uy_cfe_pendiente", pendiente_solo_la_victima
+        ):
+            AccountMove._forum_barrer_cfe_pendientes()
 
-        self.assertEqual(tamanos, [1, 1, 1])
-        self.assertEqual(set(facturas.mapped("state")), {"posted"})
+        self.assertTrue(victima.forum_post_queue_cfe_pendiente)
+        self.assertFalse(facturas[1].forum_post_queue_cfe_pendiente)
 
-    def test_15_tope_de_segundos_invalido_usa_el_default(self):
-        Move = self.env["account.move"]
-        with patch.dict(config.options, {"limit_time_real_cron": 0, "limit_time_real": 0}):
-            for valor in ("", "0", "-5", "abc"):
-                self.env["ir.config_parameter"].sudo().set_param(
-                    "forum.post_queue_max_seconds_per_run", valor
-                )
-                self.assertEqual(Move._forum_queue_max_segundos(), 300, valor)
+        def ya_no_debe_nada(recordset):
+            for move in recordset:
+                move.uy_cfe_pendiente = False
 
-    def test_16_el_tope_no_pasa_la_mitad_del_limite_del_cron(self):
-        """Con el cron muerto a los 600 s, el tope efectivo es 300 aunque digan 1000."""
-        Move = self.env["account.move"]
-        self.env["ir.config_parameter"].sudo().set_param(
-            "forum.post_queue_max_seconds_per_run", "1000"
-        )
-        with patch.dict(config.options, {"limit_time_real_cron": 600, "limit_time_real": 120}):
-            self.assertEqual(Move._forum_queue_max_segundos(), 300)
-        # Sin limite propio del cron (-1) manda limit_time_real.
-        with patch.dict(config.options, {"limit_time_real_cron": -1, "limit_time_real": 120}):
-            self.assertEqual(Move._forum_queue_max_segundos(), 60)
-        # Cron en 0: tambien limit_time_real, que es lo que usa Odoo sin workers.
-        with patch.dict(config.options, {"limit_time_real_cron": 0, "limit_time_real": 120}):
-            self.assertEqual(Move._forum_queue_max_segundos(), 60)
-        # Sin limites (los dos en 0): el parametro tal cual.
-        with patch.dict(config.options, {"limit_time_real_cron": 0, "limit_time_real": 0}):
-            self.assertEqual(Move._forum_queue_max_segundos(), 1000)
+        facturas.invalidate_recordset()
+        with patch.object(
+            type(AccountMove), "_compute_uy_cfe_pendiente", ya_no_debe_nada
+        ):
+            AccountMove._forum_barrer_cfe_pendientes()
+
+        self.assertFalse(victima.forum_post_queue_cfe_pendiente)
