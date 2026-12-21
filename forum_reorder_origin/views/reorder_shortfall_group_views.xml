@@ -28,6 +28,7 @@
                         string="Ver las reglas" title="Ver las reglas de este grupo"/>
                 <button name="action_distribuir" type="object" icon="fa-random"
                         string="Distribuir" title="Repartir el stock disponible entre estas reglas"
+                        groups="forum_reorder_origin.group_reposicion_central"
                         invisible="estado != 'parcial'"/>
             </tree>
         </field>

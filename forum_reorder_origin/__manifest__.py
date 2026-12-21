@@ -1,6 +1,6 @@
 {
     'name': 'FORUM - Optimización Reglas de Abastecimiento',
-    'version': '17.0.2.8.0',
+    'version': '17.0.2.9.0',
     'category': 'Inventory/Inventory',
     'summary': 'Agrega información de origen, sincroniza múltiplos y valida stock en reglas de reabastecimiento',
     'description': """
@@ -28,6 +28,11 @@
           las N reglas del conflicto o se reparte el stock
         - El faltante se separa en dos motivos: origen en cero (no hay nada que repartir) y
           stock parcial (lo resuelve el criterio de distribución)
+        - La demanda se calcula sobre stock >= 0: un pronóstico negativo no se suma al pedido
+        - Tope de cantidad: el mínimo y el máximo no pueden superarlo, y una cantidad a pedir
+          por encima del tope se marca como demanda sospechosa, con su filtro
+        - Grupos «Reposición — sucursal» y «Reposición — central»: ordenar, automatizar y
+          distribuir son de logística central
     """,
     'author': 'Primate',
     'website': 'https://primateuy.odoo.com',
@@ -51,6 +56,7 @@
             'forum_reorder_origin/static/src/reposicion_progreso/reposicion_progreso.js',
             'forum_reorder_origin/static/src/reposicion_progreso/reposicion_progreso.xml',
             'forum_reorder_origin/static/src/orderpoint_list/orderpoint_list_controller.js',
+            'forum_reorder_origin/static/src/orderpoint_list/orderpoint_list_buttons.xml',
         ],
     },
     'installable': True,

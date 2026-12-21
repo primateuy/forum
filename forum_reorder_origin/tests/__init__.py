@@ -6,3 +6,4 @@ from . import test_grupo_por_solicitud
 from . import test_reposicion_wis
 from . import test_reposicion_parcial
 from . import test_faltante_por_grupo
+from . import test_fase0_saneamiento
