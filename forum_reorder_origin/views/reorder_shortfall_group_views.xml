@@ -18,8 +18,10 @@
                        decoration-success="estado == 'cubierto'"/>
                 <field name="orderpoint_count" readonly="1" sum="Reglas en total"/>
                 <field name="demand_qty" readonly="1" sum="Piden en total"/>
-                <field name="available_qty" readonly="1"
-                       help="No se totaliza: cada renglón mira el stock de su propio almacén origen."/>
+                <!-- Sin «help» acá: el RelaxNG del core 17 de producción no lo acepta en un
+                     <field> de lista y rechaza la vista entera («Invalid view»). La ayuda vive en
+                     el campo del modelo, que es lo que muestra el encabezado de la columna. -->
+                <field name="available_qty" readonly="1"/>
                 <field name="shortfall_qty" readonly="1" sum="Faltante total"/>
                 <field name="coverage_rate" readonly="1" widget="progressbar"/>
                 <field name="compute_date" readonly="1" optional="hide"/>
