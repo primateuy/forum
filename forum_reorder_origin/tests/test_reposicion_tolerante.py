@@ -4,7 +4,6 @@ from unittest.mock import patch
 from odoo.addons.stock.models.stock_orderpoint import StockWarehouseOrderpoint as OrderpointCore
 from odoo.tests.common import TransactionCase, tagged
 
-from ..models import stock_warehouse_orderpoint as modulo
 from ..models.reposicion_proceso import PARAM_UMBRAL
 
 
@@ -76,21 +75,17 @@ class TestReposicionTolerante(TransactionCase):
         self.ruta.warehouse_selectable = True
         self.assertFalse(Orderpoint.search([('id', 'in', ids), ('forum_sin_ruta', '=', True)]))
 
-    def test_el_informe_se_regenera_una_vez_por_ventana(self):
-        modulo._REPORTE_ULTIMO.clear()
+    def test_abrir_el_informe_no_regenera(self):
+        """Ticket 3836: abrir Reabastecimiento nunca corre la regeneración del core."""
         Orderpoint = self.env['stock.warehouse.orderpoint']
-        self.env['ir.config_parameter'].sudo().set_param('forum_reorder_origin.reporte_minutos', '10')
         with patch.object(OrderpointCore, '_get_orderpoint_action', autospec=True,
                           return_value={'type': 'ir.actions.act_window'}) as core:
-            Orderpoint.action_open_orderpoints()
             accion = Orderpoint.action_open_orderpoints()
-            self.assertEqual(core.call_count, 1)
+            Orderpoint.with_context(force_orderpoint_recompute=True).action_open_orderpoints()
+            self.assertEqual(core.call_count, 0, "ni con el horizonte forzado")
             self.assertEqual(accion['res_model'], 'stock.warehouse.orderpoint')
-            self.env['ir.config_parameter'].sudo().set_param(
-                'forum_reorder_origin.reporte_minutos', '0')
-            Orderpoint.action_open_orderpoints()
-            self.assertEqual(core.call_count, 2, "con 0 se regenera siempre")
-        modulo._REPORTE_ULTIMO.clear()
+            Orderpoint.with_context(forum_regenerar_informe=True)._get_orderpoint_action()
+            self.assertEqual(core.call_count, 1, "con el contexto del cron sí regenera")
 
     def test_cumplibles_se_calcula_una_vez_por_peticion(self):
         Orderpoint = self.env['stock.warehouse.orderpoint']
@@ -123,8 +118,6 @@ class TestReposicionTolerante(TransactionCase):
 
     def test_el_informe_rapido_crea_lo_mismo_que_el_core(self):
         """El prefiltro de productos y la caché de reglas no cambian lo que crea el informe."""
-        modulo._REPORTE_ULTIMO.clear()
-        self.env['ir.config_parameter'].sudo().set_param('forum_reorder_origin.reporte_minutos', '0')
         Producto = self.env['product.product']
         negativos = Producto.create([{'name': 'Negativo informe %s' % i, 'type': 'product',
                                       'route_ids': [(6, 0, self.ruta.ids)]} for i in range(3)])
@@ -145,9 +138,8 @@ class TestReposicionTolerante(TransactionCase):
             core = self._foto_reglas(todos)
             sp.rollback()
         self.env.invalidate_all()
-        Orderpoint._get_orderpoint_action()
+        Orderpoint.with_context(forum_regenerar_informe=True)._get_orderpoint_action()
         rapido = self._foto_reglas(todos)
         self.assertEqual(rapido, core)
         self.assertEqual({fila[0] for fila in core}, set(negativos.ids),
                          "la prueba tiene que crear reglas para los negativos y no para el positivo")
-        modulo._REPORTE_ULTIMO.clear()

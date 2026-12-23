@@ -11,6 +11,37 @@ Versiones de referencia (22/08/2026):
                                               stock.warehouse.orderpoint con ads_qty)
 
 
+17.0.3.0.0 — el informe se regenera en segundo plano (Fase 1, ticket 3836) (23/12/2026)
+----------------------------------------------------------------------------------------
+
+El 22-12-2026 producción dejó de responder dos veces: abrir Inventario › Reabastecimiento
+regeneraba el informe entero dentro de la petición (≈ 1 millón de reglas, 4 minutos, unas
+110.000 consultas) y las ventas del PDV que necesitaban esas reglas esperaban hasta llenar los
+workers. Esa noche se contuvo a mano, cambiando el código de la acción de servidor
+`stock.action_replenishment` en la base; esta versión lo lleva al código.
+
+- `_get_orderpoint_action` nunca regenera en la petición: devuelve la lista. Cubre también el
+  cambio del horizonte de días en la pantalla, que llama directo a `action_open_orderpoints`
+  y la contención en la base no cubría. Sólo regenera con el contexto `forum_regenerar_informe`.
+- Sale el freno de 10 minutos (`_REPORTE_ULTIMO`, parámetro `reporte_minutos`): guardaba la
+  hora en una variable de cada proceso y con varios workers no frenaba.
+- Cron «Reabastecimiento: regenerar informe», diario a las 23:30 de Uruguay (02:30 UTC):
+  1. candado `pg_try_advisory_lock` (una sola regeneración a la vez, también a mano);
+  2. borra las reglas ya repuestas de a 1.000, confirmando cada tanda;
+  3. corre la regeneración del core restringida a UNA ubicación de reposición y confirma;
+  4. corta a los 480 s (parámetro `regeneracion_segundos`) y se vuelve a disparar: el
+     `limit_time_real` de 600 s de producción también mata a los workers de cron.
+  El avance vive en `forum.reorder.regeneracion`, no en un parámetro: escribir un parámetro
+  vacía las cachés de todos los workers.
+- Acción «Actualizar informe de reabastecimiento» en el menú Acción de la lista (gerente de
+  inventario): dispara el cron y avisa; se permite en cualquier horario.
+- Migración: la acción de servidor `stock.action_replenishment` vuelve a su código estándar.
+
+Junto con esto: `reorden_rendimiento` 17.0.1.2.0 acepta `reorden_diferir_siempre`, y
+`pos_sale_order_sync` 17.0.0.3 lo usa en la venta de franquicia, que ya no recalcula reglas en
+el cobro.
+
+
 17.0.2.9.0 — saneamiento y controles (Fase 0) (14/12/2026)
 ----------------------------------------------------------
 

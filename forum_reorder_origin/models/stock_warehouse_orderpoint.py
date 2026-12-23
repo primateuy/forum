@@ -2,9 +2,10 @@
 import logging
 import math
 import secrets
+import threading
 import time
 
-from odoo import _, api, fields, models
+from odoo import SUPERUSER_ID, _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 from odoo.fields import Command
 from odoo.osv import expression
@@ -16,11 +17,14 @@ from odoo.addons.primate_reposicion_avanzada.models.distribution_strategy_mixin 
 
 _logger = logging.getLogger(__name__)
 
-# Última regeneración del informe de reabastecimiento, por (base, compañía). Vive en memoria
-# del proceso a propósito: guardarla en ir.config_parameter invalidaría las cachés de todos
-# los workers en cada apertura de la pantalla. Cada worker regenera, como mucho, una vez por
-# ventana.
-_REPORTE_ULTIMO = {}
+# Regeneración del informe de reabastecimiento en segundo plano (Fase 1, ticket 3836).
+# Clave del candado de la base (pg_advisory_lock): una sola regeneración a la vez, aunque se
+# corra también a mano. Es un número fijo cualquiera, propio de este módulo.
+CANDADO_REGENERACION = 3836001
+# Segundos por ejecución del cron. Por debajo de los 600 s de `limit_time_real` de producción,
+# que también mata a los workers de cron: la regeneración se corta antes y sigue en otra.
+PARAM_REGENERACION_SEGUNDOS = 'forum_reorder_origin.regeneracion_segundos'
+REGENERACION_SEGUNDOS_POR_DEFECTO = 480
 
 # Clave de la caché por transacción del conjunto de reglas no cumplibles. Guarda un dict
 # {id de regla: 'sin_stock' | 'parcial'}: las dos clases salen de la misma agrupación, así que
@@ -1219,21 +1223,18 @@ class StockWarehouseOrderpoint(models.Model):
 
     @api.model
     def _get_orderpoint_action(self):
-        """Regenera el informe de reabastecimiento como mucho una vez por ventana.
+        """Abrir Reabastecimiento NUNCA regenera el informe dentro de la petición (ticket 3836).
 
-        El core lo recorre ENTERO cada vez que se abre la pantalla —y la pantalla se vuelve a
-        abrir sola después de cada «Ordenar»—: lee el pronóstico de todos los productos con
-        stock negativo y crea las reglas manuales que falten. Con el catálogo de Forum son
-        ≈ 20 s por apertura. Dentro de la ventana (parámetro
-        `forum_reorder_origin.reporte_minutos`, 10 por defecto; 0 la desactiva) se devuelve la
-        acción sin regenerar: las reglas que ya existen se siguen viendo y actualizando.
+        El core lo regenera entero en cada apertura —y en cada cambio del horizonte de días—:
+        sobre ~1 millón de reglas son 4 minutos y unas 110.000 consultas con miles de reglas
+        bloqueadas, y las ventas del PDV que las necesitan esperan hasta llenar los workers.
+        Así se cayó producción el 22-12-2026. La regeneración la hace el cron, almacén por
+        almacén (`_forum_regenerar_informe`); acá sólo se abre la lista.
+
+        Con el contexto `forum_regenerar_informe` (el que pone el cron) se corre la del core,
+        con el filtro rápido de productos de este módulo.
         """
-        minutos = int(self.env['ir.config_parameter'].sudo().get_param(
-            'forum_reorder_origin.reporte_minutos', 10) or 0)
-        clave = (self.env.cr.dbname, self.env.company.id)
-        ahora = time.time()
-        if minutos > 0 and not self.env.context.get('forum_reporte_forzar') \
-                and ahora - _REPORTE_ULTIMO.get(clave, 0) < minutos * 60:
+        if not self.env.context.get('forum_regenerar_informe'):
             action = self.env["ir.actions.actions"]._for_xml_id(
                 "stock.action_orderpoint_replenish")
             action['context'] = self.env.context
@@ -1246,8 +1247,174 @@ class StockWarehouseOrderpoint(models.Model):
         finally:
             self.env.cr.cache.pop('forum_reporte_reglas', None)
         res['context'] = contexto
-        _REPORTE_ULTIMO[clave] = ahora
         return res
+
+    @api.model
+    def _get_orderpoint_locations(self):
+        """En una tanda de la regeneración, sólo la ubicación de esa tanda."""
+        ubicaciones = super()._get_orderpoint_locations()
+        ids = self.env.context.get('forum_regenerar_ubicacion_ids')
+        if ids is not None:
+            ubicaciones = ubicaciones.filtered(lambda u: u.id in ids)
+        return ubicaciones
+
+    def _unlink_processed_orderpoints(self):
+        """En las tandas de la regeneración no se borra nada: el core borra TODAS las reglas
+        ya repuestas en una sola transacción. La regeneración las borra antes, por tandas
+        (`_forum_limpiar_repuestas`)."""
+        if self.env.context.get('forum_regenerar_sin_limpieza'):
+            return self.browse()
+        return super()._unlink_processed_orderpoints()
+
+    # ------------------------------------------------------------------
+    # Regeneración en segundo plano (Fase 1, ticket 3836)
+    # ------------------------------------------------------------------
+    @api.model
+    def _forum_regeneracion_tope(self):
+        """Segundos por ejecución: por debajo del `limit_time_real` de 600 s de producción,
+        que también corta a los workers de cron."""
+        try:
+            return int(self.env['ir.config_parameter'].sudo().get_param(
+                PARAM_REGENERACION_SEGUNDOS, REGENERACION_SEGUNDOS_POR_DEFECTO))
+        except (TypeError, ValueError):
+            return REGENERACION_SEGUNDOS_POR_DEFECTO
+
+    @api.model
+    def _forum_tomar_candado(self):
+        self.env.cr.execute("SELECT pg_try_advisory_lock(%s)", [CANDADO_REGENERACION])
+        return self.env.cr.fetchone()[0]
+
+    @api.model
+    def _forum_soltar_candado(self):
+        self.env.cr.execute("SELECT pg_advisory_unlock(%s)", [CANDADO_REGENERACION])
+
+    @api.model
+    def _forum_confirmar(self, confirmar):
+        if confirmar and not getattr(threading.current_thread(), 'testing', False):
+            self.env.cr.commit()
+
+    @api.model
+    def _forum_limpiar_repuestas(self, vence, confirmar=True, tanda=1000):
+        """Borra las reglas manuales ya repuestas, como el core, pero de a `tanda`.
+
+        Mismo dominio que `_unlink_processed_orderpoints` del core. Devuelve False si se
+        acabó el tiempo antes de terminar (la próxima ejecución sigue: es idempotente)."""
+        dominio = [('create_uid', '=', SUPERUSER_ID), ('trigger', '=', 'manual'),
+                   ('qty_to_order', '<=', 0)]
+        Orderpoint = self.sudo().with_context(active_test=False)
+        while True:
+            lote = Orderpoint.search(dominio, limit=tanda)
+            if not lote:
+                return True
+            lote.unlink()
+            self._forum_confirmar(confirmar)
+            if time.time() >= vence:
+                return False
+
+    @api.model
+    def _forum_regenerar_informe(self, confirmar=True):
+        """Regenera el informe de reabastecimiento almacén por almacén.
+
+        1. Candado en la base: si otra regeneración lo tiene, no hace nada.
+        2. Si no hay una vuelta en curso: borra las reglas ya repuestas por tandas y anota
+           todas las ubicaciones de reposición como pendientes.
+        3. Corre la regeneración del core restringida a UNA ubicación y confirma; los
+           bloqueos duran lo que tarda esa ubicación.
+        4. Al llegar al tope de tiempo guarda lo que falta y vuelve a disparar el cron, que
+           sigue en una ejecución nueva (cada una por debajo del `limit_time_real`).
+
+        Devuelve 'ocupado', 'sigue' o 'completa'.
+        """
+        if not self._forum_tomar_candado():
+            _logger.info("Regeneración del informe de reabastecimiento: ya hay otra en curso")
+            return 'ocupado'
+        try:
+            return self._forum_regenerar_con_candado(confirmar)
+        finally:
+            self._forum_soltar_candado()
+
+    @api.model
+    def _forum_regenerar_con_candado(self, confirmar):
+        vence = time.time() + self._forum_regeneracion_tope()
+        avance = self.env['forum.reorder.regeneracion']._registro()
+        pendientes = avance._pendientes()
+        if not pendientes:
+            if not self._forum_limpiar_repuestas(vence, confirmar=confirmar):
+                self._forum_seguir_despues()
+                return 'sigue'
+            pendientes = self.sudo()._get_orderpoint_locations().sorted('id').ids
+            avance.write({'en_curso_desde': fields.Datetime.now(), 'ultimo_error': False})
+            avance._guardar_pendientes(pendientes)
+            self._forum_confirmar(confirmar)
+        Regla = self.sudo().with_context(
+            forum_regenerar_informe=True, forum_regenerar_sin_limpieza=True)
+        while pendientes:
+            if time.time() >= vence:
+                self._forum_seguir_despues()
+                return 'sigue'
+            ubicacion_id = pendientes[0]
+            inicio = time.time()
+            try:
+                with self.env.cr.savepoint():
+                    Regla.with_context(
+                        forum_regenerar_ubicacion_ids=[ubicacion_id])._get_orderpoint_action()
+            except Exception as error:
+                # Una ubicación que falla no traba al resto: se registra y se sigue.
+                _logger.exception("Regeneración del informe: falló la ubicación %s", ubicacion_id)
+                avance.ultimo_error = "Ubicación %s: %s" % (ubicacion_id, error)
+            else:
+                _logger.info("Regeneración del informe: ubicación %s en %.1f s",
+                             ubicacion_id, time.time() - inicio)
+            pendientes = pendientes[1:]
+            avance._guardar_pendientes(pendientes)
+            self._forum_confirmar(confirmar)
+        avance.write({'ultima_completa': fields.Datetime.now(), 'en_curso_desde': False})
+        self._forum_confirmar(confirmar)
+        return 'completa'
+
+    @api.model
+    def _forum_seguir_despues(self):
+        """Vuelve a disparar el cron para seguir en una ejecución nueva."""
+        cron = self.env.ref('forum_reorder_origin.ir_cron_regenerar_informe',
+                            raise_if_not_found=False)
+        if cron and cron.active:
+            cron.sudo()._trigger()
+
+    @api.model
+    def _cron_forum_regenerar_informe(self):
+        return self._forum_regenerar_informe()
+
+    @api.model
+    def forum_encolar_regeneracion(self):
+        """Acción «Actualizar informe de reabastecimiento»: no calcula nada en la petición.
+
+        Dispara el cron y avisa. Si el cron está apagado, lo dice en vez de prometer algo
+        que no va a pasar."""
+        cron = self.env.ref('forum_reorder_origin.ir_cron_regenerar_informe',
+                            raise_if_not_found=False)
+        avance = self.env['forum.reorder.regeneracion']._registro()
+        ultima = avance.ultima_completa and fields.Datetime.context_timestamp(
+            self, avance.ultima_completa).strftime('%d/%m/%Y %H:%M')
+        if not cron or not cron.active:
+            mensaje, tipo = _("La regeneración automática está apagada: avisá a soporte."), 'warning'
+        else:
+            cron.sudo()._trigger()
+            mensaje = _("Se está actualizando el informe en segundo plano; tarda unos minutos.")
+            if avance.en_curso_desde:
+                mensaje = _("Ya hay una actualización en curso; sigue en segundo plano.")
+            tipo = 'info'
+        if ultima:
+            mensaje += " " + _("Última actualización completa: %s.", ultima)
+        return {
+            'type': 'ir.actions.client',
+            'tag': 'display_notification',
+            'params': {
+                'title': _("Informe de reabastecimiento"),
+                'message': mensaje,
+                'type': tipo,
+                'sticky': False,
+            },
+        }
 
     @api.model
     def _get_orderpoint_products(self):

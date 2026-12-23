@@ -10,3 +10,4 @@ access_forum_reposicion_proceso_masiva,forum.reposicion.proceso,model_forum_repo
 access_forum_reposicion_proceso_regla_masiva,forum.reposicion.proceso.regla,model_forum_reposicion_proceso_regla,group_reposicion_masiva,1,0,0,0
 access_forum_reposicion_proceso_system,forum.reposicion.proceso system,model_forum_reposicion_proceso,base.group_system,1,1,1,1
 access_forum_reposicion_proceso_regla_system,forum.reposicion.proceso.regla system,model_forum_reposicion_proceso_regla,base.group_system,1,1,1,1
+access_forum_reorder_regeneracion,forum.reorder.regeneracion,model_forum_reorder_regeneracion,stock.group_stock_user,1,0,0,0

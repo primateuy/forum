@@ -1,6 +1,6 @@
 {
     'name': 'FORUM - Optimización Reglas de Abastecimiento',
-    'version': '17.0.2.9.0',
+    'version': '17.0.3.0.0',
     'category': 'Inventory/Inventory',
     'summary': 'Agrega información de origen, sincroniza múltiplos y valida stock en reglas de reabastecimiento',
     'description': """
@@ -43,6 +43,7 @@
         'security/reposicion_proceso_security.xml',
         'security/ir.model.access.csv',
         'data/reposicion_proceso_data.xml',
+        'data/regeneracion_informe_data.xml',
         'wizard/reorder_warning_wizard_views.xml',
         'wizard/reorder_distribution_wizard_views.xml',
         'wizard/reorder_result_wizard_views.xml',
