@@ -1,0 +1,127 @@
+from datetime import date
+from unittest.mock import patch
+
+from odoo.tests import TransactionCase, tagged
+
+from odoo.addons.stock.models.stock_picking import Picking
+
+
+@tagged("post_install", "-at_install")
+class TestValidarEntregasFranquicia(TransactionCase):
+    """Las entregas automáticas de franquicia no pueden quedar en «Listo» por un asistente."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.company = cls.env.company
+        cls.warehouse = cls.env["stock.warehouse"].search(
+            [("company_id", "=", cls.company.id), ("delivery_steps", "=", "ship_only")], limit=1
+        )
+        cls.stock = cls.warehouse.lot_stock_id
+        cls.categ = cls.env["product.category"].create({
+            "name": "Test franquicia FIFO",
+            "property_cost_method": "fifo",
+            "property_valuation": "real_time",
+        })
+        cls.product = cls.env["product.product"].create({
+            "name": "Producto test franquicia",
+            "detailed_type": "product",
+            "categ_id": cls.categ.id,
+            "standard_price": 10.0,
+            "list_price": 100.0,
+        })
+        cls.partner = cls.env["res.partner"].create({"name": "Franquicia test", "phone": "099000000"})
+
+    def _pedido(self, cantidad, fecha=None):
+        vals = {
+            "partner_id": self.partner.id,
+            "company_id": self.company.id,
+            "warehouse_id": self.warehouse.id,
+            "order_line": [(0, 0, {"product_id": self.product.id, "product_uom_qty": cantidad, "price_unit": 100.0})],
+        }
+        if fecha:
+            vals["date_order"] = fecha
+        order = self.env["sale.order"].create(vals)
+        order.action_confirm()
+        picking = order.picking_ids
+        self.assertEqual(len(picking), 1)
+        return order, picking
+
+    def _stock(self, cantidad):
+        self.env["stock.quant"]._update_available_quantity(self.product, self.stock, cantidad)
+
+    def _simular_sms(self):
+        # stock_sms no muestra su asistente en modo test; se fuerza para reproducir el de prod.
+        return patch.object(type(self.env["stock.picking"]), "_check_warn_sms", lambda pickings: pickings)
+
+    def test_el_asistente_de_sms_trababa_la_entrega(self):
+        """Sin el arreglo, button_validate devuelve el asistente y la entrega no se valida."""
+        self._stock(5)
+        _order, picking = self._pedido(2)
+        with self._simular_sms():
+            picking.move_ids.quantity = 2
+            res = picking.button_validate()
+        self.assertEqual(res.get("res_model"), "confirm.stock.sms")
+        self.assertEqual(picking.state, "assigned")
+
+    def test_valida_con_asistente_de_sms_activo(self):
+        self._stock(5)
+        order, picking = self._pedido(2)
+        with self._simular_sms():
+            order.auto_validate_pickings()
+        self.assertEqual(picking.state, "done")
+
+    def test_sin_stock_valida_y_queda_negativo(self):
+        order, picking = self._pedido(3)
+        self.assertEqual(picking.state, "confirmed")
+        with self._simular_sms():
+            order.auto_validate_pickings()
+        self.assertEqual(picking.state, "done")
+        self.assertEqual(self.product.with_context(location=self.stock.id).qty_available, -3)
+
+    def test_cantidad_corregida_sin_entrega_parcial(self):
+        self._stock(10)
+        order, picking = self._pedido(5)
+        fallidas = picking._franquicia_validar_entrega(cantidades={picking.move_ids.id: 1})
+        self.assertFalse(fallidas)
+        self.assertEqual(picking.state, "done")
+        self.assertEqual(picking.move_ids.filtered(lambda m: m.state == "done").quantity, 1)
+        self.assertFalse(order.picking_ids - picking, "no tiene que crear entrega parcial")
+
+    def test_cantidad_corregida_a_cero_cancela(self):
+        self._stock(10)
+        _order, picking = self._pedido(5)
+        picking._franquicia_validar_entrega(cantidades={picking.move_ids.id: 0})
+        self.assertEqual(picking.state, "cancel")
+
+    def test_fecha_contable_del_pedido(self):
+        self._stock(5)
+        _order, picking = self._pedido(2)
+        picking._franquicia_validar_entrega(fecha_contable=date(2026, 10, 15))
+        asientos = picking.move_ids.stock_valuation_layer_ids.account_move_id
+        self.assertTrue(asientos, "la categoría es tiempo real: tiene que haber asiento")
+        self.assertEqual(set(asientos.mapped("date")), {date(2026, 10, 15)})
+
+    def test_una_falla_no_corta_las_demas(self):
+        self._stock(10)
+        _o1, p1 = self._pedido(1)
+        _o2, p2 = self._pedido(1)
+
+        original = Picking.button_validate
+
+        def falla_p1(pickings):
+            if p1 in pickings:
+                raise ValueError("falla simulada")
+            return original(pickings)
+
+        with patch.object(Picking, "button_validate", falla_p1):
+            fallidas = (p1 | p2)._franquicia_validar_entrega()
+        self.assertEqual(fallidas, p1)
+        self.assertEqual(p2.state, "done")
+        self.assertNotEqual(p1.state, "done")
+        self.assertIn("falla simulada", p1.message_ids[:1].body)
+
+    def test_cron_instalado_apagado_y_sin_numbercall(self):
+        cron = self.env.ref("pos_sale_order_sync.ir_cron_validar_entregas_franquicia")
+        self.assertFalse(cron.active)
+        self.assertEqual(cron.numbercall, -1)

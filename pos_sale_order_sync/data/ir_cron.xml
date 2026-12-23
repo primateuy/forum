@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Reintento diario de las entregas de franquicia que quedaron sin validar.
+         Se instala APAGADO: la primera pasada sobre lo acumulado se corre a mano, de noche y por
+         tandas. Se prende recién después de esa regularización. -->
+    <data noupdate="1">
+        <record id="ir_cron_validar_entregas_franquicia" model="ir.cron">
+            <field name="name">Franquicias: validar entregas pendientes</field>
+            <field name="model_id" ref="stock.model_stock_picking"/>
+            <field name="state">code</field>
+            <field name="code">model._cron_validar_entregas_franquicia()</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="numbercall">-1</field>
+            <field name="doall" eval="False"/>
+            <field name="active" eval="False"/>
+        </record>
+    </data>
+</odoo>

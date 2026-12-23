@@ -1,5 +1,7 @@
 from odoo import models, fields, api
 
+from .stock_picking import ESTADOS_PENDIENTES
+
 
 class SaleOrder(models.Model):
     _inherit = "sale.order"
@@ -11,19 +13,20 @@ class SaleOrder(models.Model):
         for rec in self:
             rec.numero_lineas = len(rec.order_line)
 
+    pos_franquicia_order_ids = fields.One2many(
+        "pos.order", "sale_order_id", string="Tickets del POS de franquicia", readonly=True
+    )
+
     def auto_validate_pickings(self):
+        """Valida las entregas del pedido creado desde el POS de una franquicia.
+
+        Antes se llamaba a ``button_validate`` y se descartaba lo que devolvía: si devolvía un
+        asistente (el de SMS, o el de entrega parcial) la entrega quedaba en «Listo» sin aviso.
+        Ahora se valida sin asistentes, también sin stock reservado (queda negativo), y lo que no
+        se puede validar queda anotado en la entrega.
+        """
         for order in self:
-            pickings = order.picking_ids.filtered(lambda p: p.state == "assigned")
-
-            for picking in pickings:
-                # picking.action_confirm()
-
-                # if picking.state in ("confirmed", "waiting"):
-                #     picking.action_assign()
-
-                # Set done quantities automatically
-                for move in picking.move_ids_without_package:
-                    move.quantity = move.product_uom_qty
-
-                # Validate picking
-                picking.button_validate()
+            pickings = order.picking_ids.filtered(
+                lambda p: p.state in ESTADOS_PENDIENTES and p.picking_type_code == "outgoing"
+            )
+            pickings._franquicia_validar_entrega()

@@ -16,21 +16,6 @@ class PurchaseOrder(models.Model):
         return res
 
     def _auto_validate_intercompany_pickings(self):
+        """Valida la recepción intercompañía de la franquicia sin asistentes (ver sale.order)."""
         for po in self:
-            pickings = po.picking_ids.filtered(lambda p: p.state == 'assigned')
-
-            for picking in pickings:
-                # # Confirmar picking
-                # if picking.state == "draft":
-                #     picking.action_confirm()
-
-                # # Reservar stock
-                # if picking.state in ("confirmed", "waiting"):
-                #     picking.action_assign()
-
-                # Completar cantidades
-                for move in picking.move_ids_without_package:
-                    move.quantity = move.product_uom_qty
-
-                # Validar transferencia
-                picking.button_validate()
+            po.picking_ids.filtered(lambda p: p.state == "assigned")._franquicia_validar_entrega()
