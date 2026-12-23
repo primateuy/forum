@@ -125,3 +125,23 @@ class TestValidarEntregasFranquicia(TransactionCase):
         cron = self.env.ref("pos_sale_order_sync.ir_cron_validar_entregas_franquicia")
         self.assertFalse(cron.active)
         self.assertEqual(cron.numbercall, -1)
+
+    def test_venta_de_franquicia_difiere_el_recalculo_de_reglas(self):
+        """Ticket 3836: el cobro no recalcula reglas de reabastecimiento; las deja en la cola."""
+        contextos = []
+
+        class Corte(Exception):
+            pass
+
+        def crear(modelo, vals_list):
+            contextos.append(dict(modelo.env.context))
+            raise Corte()
+
+        orden = self.env["pos.order"].new({
+            "company_id": self.company.id,
+            "lines": [(0, 0, {"product_id": self.product.id, "qty": 1, "price_unit": 100.0})],
+        })
+        with patch.object(type(self.env["sale.order"]), "create", crear), \
+                self.assertRaises(Corte):
+            orden.create_sale_order_from_pos()
+        self.assertTrue(contextos[0].get("reorden_diferir_siempre"))

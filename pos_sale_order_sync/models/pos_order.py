@@ -7,7 +7,12 @@ class PosOrder(models.Model):
     sale_order_id = fields.Many2one("sale.order", "Orden creada", readonly=True, copy=False)
 
     def create_sale_order_from_pos(self):
-        self = self.sudo()
+        # `reorden_diferir_siempre` (módulo reorden_rendimiento): la venta y la compra
+        # intercompañía de la franquicia NO recalculan en el cobro la cantidad a pedir de las
+        # reglas de esos productos; la deja en la cola en segundo plano. Si en ese momento
+        # otro proceso tiene esas reglas bloqueadas, el cobro se quedaba esperando (ticket
+        # 3836, caída del 22-12-2026). Sin ese módulo instalado, el contexto no hace nada.
+        self = self.sudo().with_context(reorden_diferir_siempre=True)
 
         for pos_order in self:
             if pos_order.sale_order_id:
