@@ -9,8 +9,8 @@ class StockPickingType(models.Model):
         copy=False,
         help='Si la tienda no confirma la recepción, la tarea nocturna la confirma cuando '
              'se cumple el plazo desde el envío del depósito (10 días por defecto). '
-             'Lo que no llegó se cancela si el envío del depósito está cerrado; si sigue '
-             'abierto, queda pendiente en una recepción nueva.',
+             'Lo que no llegó se cancela si el envío del depósito está cerrado o si no tiene '
+             'envío; si sigue abierto, queda pendiente en una recepción nueva.',
     )
 
     def _forum_tipo_excluido(self):

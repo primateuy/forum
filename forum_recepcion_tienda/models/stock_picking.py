@@ -96,10 +96,11 @@ class StockPicking(models.Model):
     def _forum_origen_cerrado(move):
         """El envío del depósito que alimenta el movimiento ya no va a mandar nada más.
 
-        Un movimiento sin origen no se considera cerrado: no hay de dónde saber si va a llegar,
-        así que su saldo queda pendiente."""
-        origenes = move.move_orig_ids
-        return bool(origenes) and all(o.state in ('done', 'cancel') for o in origenes)
+        Un movimiento sin origen cuenta como cerrado: si el depósito no tiene un envío para él,
+        no va a llegar nada (decisión de Daryl, 24-12-2026). Dejarlo pendiente lo dejaba esperando
+        para siempre: ninguna corrida lo vuelve a tomar, porque no hay envío del que contar el
+        plazo. En el ensayo de validación eran 26 líneas, casi todas bolsas."""
+        return all(o.state in ('done', 'cancel') for o in move.move_orig_ids)
 
     # ------------------------------------------------------------------ confirmación
 

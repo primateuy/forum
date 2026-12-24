@@ -1,6 +1,6 @@
 {
     'name': 'FORUM - Confirmación automática de recepciones en tiendas',
-    'version': '17.0.1.0.0',
+    'version': '17.0.1.0.1',
     'category': 'Inventory/Inventory',
     'summary': 'Confirma sola la recepción en tienda a los 10 días del envío del depósito',
     'description': """
@@ -9,8 +9,9 @@
 
         - Una tarea nocturna confirma las recepciones cuyo último envío del depósito tiene 10
           días o más: pasa a Existencias de la tienda lo que está en Tránsito.
-        - Lo que no llegó se cancela si el envío del depósito ya está cerrado; si sigue
-          abierto queda pendiente en una recepción nueva, para cuando el depósito lo despache.
+        - Lo que no llegó se cancela si el envío del depósito ya está cerrado o si no tiene
+          envío; si sigue abierto queda pendiente en una recepción nueva, para cuando el
+          depósito lo despache.
         - Sin correos, SMS, e-Remitos ni envíos a WIS. Deja una nota en cada recepción.
         - La misma lógica sirve para la regularización, por tienda, con
           scripts/regularizar_recepciones.py.

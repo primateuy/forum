@@ -159,6 +159,22 @@ class TestAutoconfirmarRecepciones(TransactionCase):
         self.assertEqual(sum(pendiente.move_ids.mapped('product_uom_qty')), 4)
         self.assertEqual(resultado['pendiente_en'], pendiente.name)
 
+    def test_linea_sin_envio_de_origen_se_cancela(self):
+        """Una línea que el depósito no tiene en ningún envío no va a llegar: se cancela."""
+        _e, recepcion = self._envio([(self.producto_a, 5, 5)], cerrar_saldo=True)
+        suelta = self.env['stock.move'].create({
+            'name': 'bolsas', 'product_id': self.producto_b.id, 'product_uom_qty': 800,
+            'product_uom': self.producto_b.uom_id.id, 'picking_id': recepcion.id,
+            'location_id': self.transito.id, 'location_dest_id': self.ubic_tienda.id,
+        })
+        suelta._action_confirm()
+        self.assertEqual(recepcion.state, 'assigned')
+        _estado, (resultado,) = self._correr()
+        self.assertEqual((resultado['recibidas'], resultado['canceladas'], resultado['pendientes']), (5, 800, 0))
+        self.assertEqual(recepcion.state, 'done')
+        self.assertEqual(suelta.state, 'cancel')
+        self.assertFalse(recepcion.backorder_ids.filtered(lambda p: p.state != 'cancel'))
+
     def test_mezcla_cancela_lo_cerrado_y_deja_lo_abierto(self):
         """Un producto con el envío cerrado y otro con el envío abierto, en la misma recepción."""
         _e1, r1 = self._envio([(self.producto_a, 10, 6)], cerrar_saldo=True)
