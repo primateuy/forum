@@ -9,7 +9,7 @@ hizo en cada una. Se corre con odoo-bin shell, con el servicio andando y fuera d
       | venv/bin/python src/odoo-bin shell -c odoo.conf --no-http --max-cron-threads=0 --log-level=warn
 
 PARAMS:
-    almacen   nombre del almacén (como empieza, sin distinguir mayúsculas). Obligatorio.
+    almacen   nombre del almacén, exacto o como empieza, sin distinguir mayúsculas. Obligatorio.
     salida    ruta del CSV. Obligatorio.
     limite    como máximo esa cantidad de recepciones. Opcional.
     segundos  corta al pasar ese tiempo. Opcional.
@@ -23,7 +23,10 @@ PARAMS = globals().get('PARAMS', {})
 if not PARAMS.get('almacen') or not PARAMS.get('salida'):
     raise SystemExit("Faltan PARAMS['almacen'] y PARAMS['salida'].")
 
-almacenes = env['stock.warehouse'].search([('name', '=ilike', PARAMS['almacen'] + '%')])
+# Primero el nombre exacto: «CENTRO» también es el comienzo de «CENTRO LOGISTICO».
+almacenes = env['stock.warehouse'].search([('name', '=ilike', PARAMS['almacen'])])
+if not almacenes:
+    almacenes = env['stock.warehouse'].search([('name', '=ilike', PARAMS['almacen'] + '%')])
 if len(almacenes) != 1:
     raise SystemExit(f"«{PARAMS['almacen']}» coincide con {len(almacenes)} almacenes: {almacenes.mapped('name')}")
 
