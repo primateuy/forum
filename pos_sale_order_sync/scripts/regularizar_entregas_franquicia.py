@@ -19,7 +19,6 @@ import csv
 import os
 import time
 
-from odoo import fields
 
 # (entrega, código del producto, cantidad que tiene hoy, cantidad a entregar)
 # Se cargó el precio en el campo cantidad: 1 prenda a $1.290 quedó como 1.290 prendas a $1.
@@ -101,7 +100,7 @@ else:
                 print("== Tope de tiempo: se corta acá; volver a correr para seguir.")
                 break
             antes = picking.state
-            fecha = fields.Date.to_date(picking.sale_id.date_order)
+            fecha = picking._franquicia_fecha_contable()
             t0 = time.monotonic()
             if picking.name in bloqueadas:
                 salteadas += 1

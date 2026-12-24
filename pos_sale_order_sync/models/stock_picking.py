@@ -11,6 +11,10 @@ _logger = logging.getLogger(__name__)
 # «waiting» queda afuera a propósito: espera otra operación encadenada.
 ESTADOS_PENDIENTES = ("assigned", "confirmed")
 
+# Zona horaria de la fecha contable. ``date_order`` se guarda en UTC: tomar su fecha tal cual pone
+# las ventas hechas después de las 21:00 de Uruguay en el día siguiente (ticket 3859).
+TZ_FECHA_CONTABLE = "America/Montevideo"
+
 
 class StockPicking(models.Model):
     _inherit = "stock.picking"
@@ -111,11 +115,19 @@ class StockPicking(models.Model):
             ("state", "in", list(ESTADOS_PENDIENTES)),
         ]
 
+    def _franquicia_fecha_contable(self):
+        """Fecha del pedido de venta en hora de Uruguay, para el asiento de valuación."""
+        self.ensure_one()
+        momento = self.sale_id.date_order
+        if not momento:
+            return False
+        return fields.Date.context_today(self.with_context(tz=TZ_FECHA_CONTABLE), timestamp=momento)
+
     @api.model
     def _cron_validar_entregas_franquicia(self, limite=500, segundos=600, commit=True):
         """Reintenta las entregas de franquicia que quedaron sin validar.
 
-        Cada entrega se valida con la fecha de su pedido de venta. Con ``commit`` se confirma una
+        Cada entrega se valida con la fecha de su pedido de venta, en hora de Uruguay. Con ``commit`` se confirma una
         por una para no perder lo hecho si el proceso se corta; en los tests va en False.
         """
         inicio = time.monotonic()
@@ -124,7 +136,7 @@ class StockPicking(models.Model):
         for picking in pickings:
             if time.monotonic() - inicio > segundos:
                 break
-            fecha = picking.sale_id.date_order and fields.Date.to_date(picking.sale_id.date_order)
+            fecha = picking._franquicia_fecha_contable()
             if picking._franquicia_validar_entrega(fecha_contable=fecha):
                 fallidas += 1
             else:

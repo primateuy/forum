@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import patch
 
 from odoo.tests import TransactionCase, tagged
@@ -101,6 +101,21 @@ class TestValidarEntregasFranquicia(TransactionCase):
         asientos = picking.move_ids.stock_valuation_layer_ids.account_move_id
         self.assertTrue(asientos, "la categoría es tiempo real: tiene que haber asiento")
         self.assertEqual(set(asientos.mapped("date")), {date(2026, 10, 15)})
+
+    def test_fecha_contable_en_hora_de_uruguay(self):
+        """Ticket 3859: una venta del 21/12 a las 22:00 de Uruguay (01:00 UTC del 22) va al 21."""
+        self._stock(5)
+        order, picking = self._pedido(2)
+        order.date_order = datetime(2026, 12, 22, 1, 0)  # confirmar pisa date_order con «ahora»
+        self.assertEqual(picking._franquicia_fecha_contable(), date(2026, 12, 21))
+        cron = self.env["stock.picking"].with_context(tz="UTC")
+        with patch.object(
+            type(cron), "_franquicia_dominio_pendientes", lambda self_: [("id", "=", picking.id)]
+        ):
+            cron._cron_validar_entregas_franquicia(commit=False)
+        self.assertEqual(picking.state, "done")
+        asientos = picking.move_ids.stock_valuation_layer_ids.account_move_id
+        self.assertEqual(set(asientos.mapped("date")), {date(2026, 12, 21)})
 
     def test_una_falla_no_corta_las_demas(self):
         self._stock(10)
