@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- noupdate: si Forum cambia el plazo o el horario, un -u no lo pisa. -->
+    <data noupdate="1">
+        <record id="param_dias_plazo" model="ir.config_parameter">
+            <field name="key">forum_recepcion_tienda.dias_plazo</field>
+            <field name="value">10</field>
+        </record>
+        <record id="param_segundos_por_corrida" model="ir.config_parameter">
+            <field name="key">forum_recepcion_tienda.segundos_por_corrida</field>
+            <field name="value">480</field>
+        </record>
+        <record id="param_hora_desde" model="ir.config_parameter">
+            <field name="key">forum_recepcion_tienda.hora_desde</field>
+            <field name="value">22</field>
+        </record>
+        <record id="param_hora_hasta" model="ir.config_parameter">
+            <field name="key">forum_recepcion_tienda.hora_hasta</field>
+            <field name="value">7</field>
+        </record>
+    </data>
+</odoo>
