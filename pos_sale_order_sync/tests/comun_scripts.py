@@ -18,47 +18,59 @@ def a_las(hora, minuto=0):
     return lambda: comun.ZONA.localize(datetime(2026, 12, 29, hora, minuto))
 
 
-class TransaccionTest(comun.TransaccionPrueba):
+class TransaccionTest(comun.Transaccion):
     """Los modos de verdad guardan y deshacen la transacción entera: en un test romperían la base.
 
-    Acá «guardar» suelta un savepoint. El modo prueba deshace hasta el savepoint inicial.
+    Acá cada unidad es un savepoint. «Guardar» lo suelta; en el modo prueba, lo deshace.
     """
 
     prueba = False
+    recuerda = {}  # {transacción: ¿quedó?}: en un test son todas la misma transacción de la base
     al_guardar = None  # (antes, después): para cortar justo ahí
     contesta = True  # la base contesta si quedó guardada
 
     def __init__(self, env):
         super().__init__(env)
-        self.guardada, self.abierta = False, False
-        env.flush_all()
-        env.cr.execute("SAVEPOINT corrida_3859")
+        self.abierta, self.numero = False, None
 
     def empezar(self):
+        self.env.flush_all()
+        self.env.cr.execute("SAVEPOINT unidad_3859")
+        self.abierta, self.numero = True, None
         super().empezar()
-        self.guardada, self.abierta = False, True
 
     def guardar(self):
         antes, despues = self.al_guardar or (None, None)
         if antes:
             raise antes
-        super().guardar()
-        self.guardada, self.abierta = True, False
+        self.asentar()
+        if self.prueba:
+            self.deshacer()
+        else:
+            self.env.cr.execute("RELEASE SAVEPOINT unidad_3859")
+            self.abierta = False
+            if self.numero:
+                self.recuerda[self.numero] = True
         if despues:
             raise despues
 
     def deshacer(self):
         if self.abierta:
-            super().deshacer()
+            self.env.clear()
+            self.env.cr.precommit.clear()
+            self.env.cr.execute("ROLLBACK TO SAVEPOINT unidad_3859")
+            self.abierta = False
+
+    def identificar(self):
+        self.numero = len(self.recuerda) + 1
+        self.recuerda[self.numero] = False
+        return self.numero
 
     def quedo_guardada(self, numero):
-        return self.guardada if self.contesta else None
+        return self.recuerda.get(numero) if self.contesta else None
 
     def terminar(self):
         self.env.flush_all()
-        if self.prueba:
-            self.env.clear()
-            self.env.cr.execute("ROLLBACK TO SAVEPOINT corrida_3859")
 
 
 class TransaccionTestPrueba(TransaccionTest):

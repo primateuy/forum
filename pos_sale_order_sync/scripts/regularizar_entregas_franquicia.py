@@ -21,17 +21,32 @@ Vuelta atrás: la misma orden de prueba o de commit, más FRA_VOLVER=/ruta/csv/.
 
 Opciones (una opción desconocida frena):
     FRA_MODO                  informe (por defecto; no escribe y lo impide PostgreSQL), prueba (escribe
-                              y deshace todo al final) o commit (guarda de a una operación).
+                              y deshace, de a una operación) o commit (guarda de a una operación).
     FRA_TIENDA                nombre completo o id del almacén. Obligatoria en prueba y commit.
     FRA_TOPE_ENTREGAS         máximo de entregas de la corrida. Obligatorio en prueba y commit.
     FRA_TOPE_RECEPCIONES      máximo de recepciones de la corrida. Obligatorio en prueba y commit.
     FRA_ESPERADAS_ENTREGAS    cuántas entregas tiene que haber en la tienda. Obligatorio en commit.
     FRA_ESPERADAS_RECEPCIONES cuántas recepciones tiene que haber. Obligatorio en commit.
-    FRA_MARGEN                diferencia admitida contra cada conteo esperado, hasta 10. Obligatorio en commit.
+    FRA_MARGEN                diferencia admitida contra cada conteo esperado: hasta 10, y nunca más del
+                              10 % (con menos de 10 esperadas es 0). Obligatorio en commit.
     FRA_SALIDA                carpeta donde dejar los CSV, con la ruta completa. Obligatoria siempre.
     FRA_VOLVER                CSV de resultado de una corrida commit: crea y valida la devolución de
                               cada operación guardada. Lleva los mismos modos, topes y conteos.
     FRA_FUERA_DE_HORARIO      1 = no mira la hora. Sólo en una base neutralizada.
+
+Cuánto puede esperar una caja. Todas las tiendas de FORUM comparten la numeración del diario de
+stock: mientras una operación crea sus asientos, cualquier otra venta que cree uno en ese mes espera.
+    informe           nada: no toma bloqueos.
+    prueba y commit   lo que tarda una operación, por lo general menos de un segundo. El máximo real
+                      sale al final y en la columna «retuvo». Si otra sesión tiene el diario o el stock,
+                      se espera 2 segundos, se suelta todo, se reintenta 3 veces y, si no, se saltea.
+
+Si una caja abierta de la tienda vendió en los últimos 15 minutos, no empieza. Se mira de nuevo antes de
+cada operación: si entra una venta, termina la que está en curso y para, con el CSV al día. Pasar a la
+próxima tienda y volver después.
+
+Código de salida: 0 = todo hecho; 2 = freno; 3 = terminó, pero algo quedó salteado, deshecho, con error
+o sin alcanzar (dice cuántos y por qué); 4 = la tienda está vendiendo; 1 = error no previsto.
 
 En el CSV de resultado, cada operación guardada tiene dos anotaciones: «por guardar» y «guardada».
 Vale la última. Si quedó en «por guardar» o «sin confirmar», la vuelta atrás mira la base.
@@ -39,13 +54,16 @@ Vale la última. Si quedó en «por guardar» o «sin confirmar», la vuelta atr
 import os
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
+
+import pytz
 
 from odoo.tools import float_compare, float_is_zero, html2plaintext
 
 from odoo.addons.pos_sale_order_sync.scripts import comun
 from odoo.addons.pos_sale_order_sync.scripts.comun import Freno
 
+MINUTOS_SIN_VENTAS = 15
 CLASES = {"outgoing": "entrega", "incoming": "recepcion"}
 # Una fila por movimiento. «cantidad» lleva el signo del efecto en el stock de la tienda.
 COLUMNAS_PREVIO = [
@@ -57,7 +75,7 @@ COLUMNAS_RESULTADO = [
     "tipo", "operacion_id", "operacion", "tienda", "tienda_id", "venta", "fecha_asiento", "estado_antes",
     "movimiento_id", "producto_id", "codigo", "cantidad", "resultado", "asiento", "capas", "correccion_estimada",
     "correccion_real", "correccion_asientos", "correccion_empresa", "correccion_fecha",
-    "punto_emision_cambio", "segundos", "transaccion", "detalle",
+    "punto_emision_cambio", "segundos", "retuvo", "transaccion", "detalle",
 ]
 
 
@@ -88,6 +106,7 @@ class Operacion:
         self.lineas = [Linea(m) for m in lineas_pendientes(picking)]
         self.unidades = sum(l.cantidad for l in self.lineas)
         self.correcciones = {}  # product_id -> importe estimado
+        self.sin_estimar = set()  # productos cuyo costo no es FIFO ni promedio
         self.ya_facturada = set()  # productos cuya corrección lleva además el asiento de gastos
 
     def correccion(self):
@@ -144,6 +163,42 @@ def controlar_consulta(env, operaciones, tienda=None):
     return filas
 
 
+# --- ¿La tienda está vendiendo? --------------------------------------------------------------------
+
+def cajas(env, tienda_id=None):
+    """{tienda: (cajas abiertas, última venta, última venta de una caja abierta)}, en hora UTC.
+
+    La tienda de una caja es el almacén de su tipo de pedido, el mismo donde se crea la entrega. De
+    cada venta vale lo último entre la hora del ticket y la de llegada al servidor: una venta sin
+    conexión llega después.
+    """
+    env.cr.execute("""
+        SELECT t.warehouse_id,
+               count(DISTINCT s.id) FILTER (WHERE s.state <> 'closed'),
+               max(greatest(po.date_order, po.create_date)),
+               max(greatest(po.date_order, po.create_date)) FILTER (WHERE s.state <> 'closed')
+        FROM pos_config pc
+        JOIN sale_order_type t ON t.id = pc.tipo_pedido_venta_id
+        JOIN pos_session s ON s.config_id = pc.id
+        LEFT JOIN pos_order po ON po.session_id = s.id
+        WHERE t.warehouse_id = coalesce(%s, t.warehouse_id)
+        GROUP BY 1""", [tienda_id])
+    return {f[0]: f[1:] for f in env.cr.fetchall()}
+
+
+def hora_uy(momento):
+    return f"{pytz.utc.localize(momento).astimezone(comun.ZONA):%d/%m %H:%M}" if momento else "-"
+
+
+def exigir_sin_ventas(env, tienda, horario):
+    """Frena si una caja abierta de la tienda vendió hace poco. Una caja abierta y quieta no frena."""
+    _abiertas, _ultima, ultima = cajas(env, tienda.id).get(tienda.id, (0, None, None))
+    ahora = horario.ahora().astimezone(pytz.utc).replace(tzinfo=None)
+    if ultima and ultima > ahora - timedelta(minutes=MINUTOS_SIN_VENTAS):
+        raise comun.Vendiendo(f"{tienda.name} está vendiendo: última venta {hora_uy(ultima)}. Pasar a la próxima tienda "
+                              f"y volver cuando lleve {MINUTOS_SIN_VENTAS} minutos sin ventas")
+
+
 # --- Estimación de los asientos de corrección de costo --------------------------------------------
 
 class Costos:
@@ -194,6 +249,9 @@ class Costos:
             estado = self._cargar(product_id, operacion.empresa_id)
             if not estado["valuado"] or float_is_zero(cantidad, precision_rounding=estado["redondeo"]):
                 continue
+            if estado["metodo"] not in ("fifo", "average"):
+                operacion.sin_estimar.add(product_id)
+                continue
             if operacion.clase == "entrega":
                 self._salida(estado, cantidad)
                 continue
@@ -237,7 +295,7 @@ class Costos:
         e["cantidad"] += cantidad
         e["valor"] += entra["valor"]
         e["positivas"].append(entra)
-        if not e["negativas"] or e["metodo"] == "standard":
+        if not e["negativas"]:
             return 0.0, False
         total, facturada = 0.0, False
         for negativa in list(e["negativas"]):
@@ -301,7 +359,7 @@ def recortar(operaciones, topes):
 
 # --- Informe --------------------------------------------------------------------------------------
 
-def imprimir_informe(operaciones, filas):
+def imprimir_informe(env, operaciones, filas):
     print("== Entran en la corrida")
     print(f"   {'id y tienda':<36} {'entregas':>8} {'unid.':>7} {'recepc.':>8} {'unid.':>7} {'de noche':>9}")
     tiendas = defaultdict(lambda: defaultdict(float))
@@ -316,6 +374,11 @@ def imprimir_informe(operaciones, filas):
         t = tiendas[nombre]
         print(f"   {nombre:<36} {t['entrega']:>8.0f} {t['entrega_u']:>7.0f} {t['recepcion']:>8.0f} "
               f"{t['recepcion_u']:>7.0f} {t['noche']:>9.0f}")
+    print("== Cajas (con una venta en los últimos 15 minutos, la corrida de esa tienda no empieza)")
+    estado = cajas(env)
+    for tienda_id, nombre in sorted({(o.tienda_id, o.tienda) for o in operaciones}, key=lambda t: t[1]):
+        abiertas, ultima, _u = estado.get(tienda_id, (0, None, None))
+        print(f"   {tienda_id:>4} {nombre:<36} cajas abiertas: {abiertas}. Última venta: {hora_uy(ultima)}")
     print("== Quedan afuera")
     afuera = [f for f in filas if f["situacion"] != "entra"]
     for f in afuera:
@@ -323,7 +386,7 @@ def imprimir_informe(operaciones, filas):
               f"{f['primera_venta'] or '-'} al {f['ultima_venta'] or '-'}: {f['situacion'].removeprefix('afuera: ')}")
     if not afuera:
         print("   ninguna")
-    print("== Asientos de corrección de costo que crearía Odoo (estimación)")
+    print("== Asientos de corrección de costo que crearía Odoo (es una estimación: puede diferir en centavos)")
     con = [o for o in operaciones if o.correcciones]
     por_producto = defaultdict(lambda: [0, 0.0, False])
     for o in con:
@@ -337,6 +400,10 @@ def imprimir_informe(operaciones, filas):
         print(f"   {tienda:<36} {codigo:<18} {cantidad:>5.0f} u. {importe:>12.2f}  en {empresa}, con la fecha de la venta"
               f"{'; más otro asiento igual contra gastos' if facturada else ''}")
     print(f"   Total: {len(por_producto)} producto(s), {sum(o.correccion() for o in con):.2f}")
+    sin_estimar = [o for o in operaciones if o.sin_estimar]
+    if sin_estimar:
+        print(f"   ATENCIÓN: {len(sin_estimar)} operación(es) traen productos cuyo costo no es FIFO ni promedio. "
+              "Sus correcciones no están estimadas: " + ", ".join(o.nombre for o in sin_estimar[:20]))
 
 
 def escribir_previo(env, ruta, operaciones):
@@ -401,6 +468,20 @@ def ultimo(env, tabla):
     return env.cr.fetchone()[0]
 
 
+def validar_o_anotar(env, picking, fecha):
+    """Valida, o deja la misma nota que el cron. Un choque con otra sesión no es una falla: se reintenta."""
+    try:
+        with env.cr.savepoint():
+            # Con la empresa de la operación: en el core viejo, la corrección de gastos sale de la empresa activa.
+            picking.with_company(picking.company_id)._franquicia_validar_una({}, fecha)
+    except Exception as error:  # noqa: BLE001 - se informa y se sigue con la próxima
+        if comun.es_choque(error):
+            raise
+        picking.message_post(body=f"No se pudo validar automáticamente esta entrega: {error}")
+        return True
+    return False
+
+
 def validar_y_controlar(env, picking, fecha, tx, externos):
     """Valida una operación y comprueba el resultado antes de guardar."""
     movimientos = lineas_pendientes(picking)
@@ -412,15 +493,16 @@ def validar_y_controlar(env, picking, fecha, tx, externos):
         esperado[move.product_id.id, ubicacion.id] += -cantidad if sale else cantidad
     capa, asiento = ultimo(env, "stock_valuation_layer"), ultimo(env, "account_move")
     externos.marcar()
-    configuracion, punto = comun.huella_configuracion(env), punto_emision(picking)
+    configuracion, punto = comun.Configuracion(env), punto_emision(picking)
 
-    # Con la empresa de la operación: en el core viejo, la corrección de gastos sale de la empresa activa.
-    fallida = picking.with_company(picking.company_id)._franquicia_validar_entrega(fecha_contable=fecha)
+    # Desde acá se retiene stock y, apenas se crea un asiento, el número siguiente del diario.
+    tx.desde = time.monotonic()
+    fallida = validar_o_anotar(env, picking, fecha)
     tx.asentar()
     nuevos = externos.nuevos()
     if nuevos:
         raise Deshecha("iba a salir algo hacia afuera: " + "; ".join(nuevos))
-    cambiadas = [t for t, h in comun.huella_configuracion(env).items() if configuracion[t] != h]
+    cambiadas = configuracion.cambiadas()
     if cambiadas:
         raise Deshecha(f"cambió configuración: {', '.join(cambiadas)}")
     if fallida:
@@ -471,6 +553,13 @@ def validar_operacion(env, operacion, tx, externos):
     return validar_y_controlar(env, picking, picking._franquicia_fecha_contable(), tx, externos)
 
 
+def probar_operacion(env, operacion, tx, externos):
+    """En la prueba cada operación parte de la base de hoy, sin las anteriores: el costo se estima igual."""
+    operacion.correcciones, operacion.ya_facturada, operacion.sin_estimar = {}, set(), set()
+    Costos(env).simular(operacion)
+    return validar_operacion(env, operacion, tx, externos)
+
+
 # --- Volver atrás ---------------------------------------------------------------------------------
 
 class Vuelta:
@@ -480,7 +569,7 @@ class Vuelta:
         self.id, self.nombre, self.clase = int(fila["operacion_id"]), fila["operacion"], fila["tipo"]
         self.tienda, self.tienda_id, self.venta = fila["tienda"], int(fila["tienda_id"]), fila["venta"]
         self.fecha = datetime.strptime(fila["fecha_asiento"], "%Y-%m-%d").date()
-        self.estado, self.lineas, self.dudosa = "done", [], False
+        self.estado, self.lineas, self.dudosa, self.correcciones = "done", [], False, {}
 
     base = Operacion.base
 
@@ -545,34 +634,51 @@ def filas_resultado(operacion, datos, inicio):
              "segundos": round(time.monotonic() - inicio, 2)} for f in operacion.filas()]
 
 
-def recorrer(env, operaciones, hacer, tx, horario, candado, resultado, externos, prueba):
-    cuenta, hechas, corte, en_curso = defaultdict(int), set(), None, None
+def recorrer(env, tienda, operaciones, hacer, tx, horario, candado, resultado, externos, prueba):
+    cuenta, hechas, corte = defaultdict(int), set(), None
+    reintentos, sobrante = comun.Reintentos(tx, horario), comun.Sobrante()
+    retuvo, comparadas, distintas = 0.0, 0, 0
+
+    def intentar(operacion, inicio):
+        """Una operación en una transacción propia. Devuelve qué pasó, ya anotado."""
+        tx.desde = None
+        tx.empezar()
+        comun.exigir_sin_bloqueo(env["stock.picking"].sudo().browse(operacion.id).exists().company_id)
+        datos = hacer(env, operacion, tx, externos)
+        if prueba and datos["resultado"] == "guardada":
+            datos["resultado"] = "probada"
+        datos["retuvo"] = round(time.monotonic() - tx.desde, 2)
+        resultado.guardar(filas_resultado(operacion, datos, inicio))
+        return datos
+
     try:
         for operacion in operaciones:
             if not horario.abierto():
                 corte = f"corte por horario a las {horario.ahora():%H:%M}"
                 break
             candado.exigir()
-            inicio, datos = time.monotonic(), {}
+            exigir_sin_ventas(env, tienda, horario)
+            inicio = time.monotonic()
             try:
-                tx.empezar()
-                comun.exigir_sin_bloqueo(env["stock.picking"].sudo().browse(operacion.id).exists().company_id)
-                datos = hacer(env, operacion, tx, externos)
-                if prueba and datos["resultado"] == "guardada":
-                    datos["resultado"] = "probada"
-                en_curso = operacion.id
-                resultado.guardar(filas_resultado(operacion, datos, inicio))
+                datos = reintentos.hacer(lambda: intentar(operacion, inicio))  # noqa: B023 - se usa en el acto
             except Freno:
                 tx.deshacer()
                 raise
             except Exception as error:  # noqa: BLE001 - una falla no pierde lo guardado ni corta el resto
                 tx.deshacer()
-                salteada = isinstance(error, Salteada)
+                salteada = isinstance(error, (Salteada, comun.Ocupada))
                 datos = {"resultado": "salteada" if salteada else "deshecha",
                          "detalle": str(error) if salteada else f"{type(error).__name__}: {error}"[:300]}
                 resultado.filas(filas_resultado(operacion, datos, inicio))
-            hechas.add(operacion.id)
+            hechas.add(operacion.id)  # lo que sigue ya no puede cambiar lo anotado
             cuenta[datos["resultado"]] += 1
+            retuvo = max(retuvo, datos.get("retuvo") or 0)
+            for producto, real in datos.get("productos", {}).items():
+                estimada, real = operacion.correcciones.get(producto) or 0, real["correccion_real"] or 0
+                if isinstance(operacion, Operacion) and (estimada or real):
+                    comparadas += 1
+                    distintas += abs(estimada - real) > 0.05
+            sobrante.anotar(datos["resultado"], datos.get("detalle"))
             if tx.conexion_perdida():
                 raise Freno("se perdió la conexión con la base")
             if externos.intentos:
@@ -582,18 +688,29 @@ def recorrer(env, operaciones, hacer, tx, horario, candado, resultado, externos,
         raise
     finally:
         try:
-            resuelto = resultado.resolver()
-            if resuelto:
-                hechas.add(en_curso)
-                cuenta[resuelto] += 1
+            resultado.resolver()
+            for operacion_id, como in resultado.resueltas.items():
+                if operacion_id not in hechas:  # se cortó antes de contarla
+                    hechas.add(operacion_id)
+                    cuenta[como] += 1
+                    sobrante.anotar(como, "se cortó al guardar")
             faltan = [o for o in operaciones if o.id not in hechas]
             cuenta["no alcanzada"] += len(faltan)
+            if faltan:
+                sobrante.anotar("no alcanzada", corte or "la corrida se interrumpió", len(faltan))
             resultado.filas([{**f, "resultado": "no alcanzada", "detalle": corte or "la corrida se interrumpió"}
                              for o in faltan for f in o.filas()])
         except Freno as freno:
             print(f"   El CSV quedó incompleto: {freno}. Lo «por guardar» hay que mirarlo en la base.")
         print("== Resultado: " + ", ".join(f"{n} {r}" for r, n in cuenta.items() if n)
               + (f". {corte}" if corte else "") + f"\n   Detalle: {resultado.ruta}", flush=True)
+        print(f"   Lo máximo que se retuvo el diario: {retuvo:.1f} s. Reintentos por otra sesión: {reintentos.cantidad}.")
+        if comparadas:
+            print(f"   Correcciones de costo: {comparadas - distintas} de {comparadas} dieron lo estimado, salvo centavos.")
+        sobrante.imprimir()
+        choques = sobrante.motivos["salteada", comun.Ocupada.DETALLE]
+        if choques:
+            print(f"   {choques} quedaron pendientes por choque con otra sesión: repetir el informe y correr lo que quede.")
     return {r: n for r, n in cuenta.items() if n}
 
 
@@ -628,7 +745,7 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
     else:
         operaciones = armar_plan(env, buscar_pendientes(env, tienda))
         filas = controlar_consulta(env, operaciones, tienda)
-        hacer = validar_operacion
+        hacer = probar_operacion if modo == "prueba" else validar_operacion
     cuenta = contar(operaciones)
     print(f"   {cuenta['entrega']} entregas y {cuenta['recepcion']} recepciones")
     if op["volver"]:
@@ -637,7 +754,7 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
 
     if modo == "informe":
         if not op["volver"]:
-            imprimir_informe(operaciones, filas)
+            imprimir_informe(env, operaciones, filas)
             escribir_previo(env, os.path.join(salida, f"3859_B_{sello}_lista.csv"), operaciones)
         bloqueos = comun.fechas_de_bloqueo(companias)
         print(f"== Fechas de bloqueo contable: {'; '.join(bloqueos) or 'ninguna'}")
@@ -650,6 +767,7 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
         for clase, opcion in (("entrega", "entregas"), ("recepcion", "recepciones")):
             comun.controlar_conteo(opcion, cuenta[clase], op[f"esperadas_{opcion}"], op["margen"])
     comun.exigir_sin_bloqueo(companias)
+    exigir_sin_ventas(env, tienda, horario)
     topes = {"entrega": op["tope_entregas"], "recepcion": op["tope_recepciones"]}
     elegidas = recortar(operaciones, topes)
     if not op["volver"] and len(elegidas) != len(operaciones):
@@ -660,18 +778,22 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
     with comun.Candado(env) as candado, comun.sin_red() as intentos:
         if not op["volver"]:
             escribir_previo(env, os.path.join(salida, f"3859_B_{sello}_antes.csv"), elegidas)
-        resultado = comun.Registro(os.path.join(salida, f"3859_B_{sello}_resultado.csv"), COLUMNAS_RESULTADO, tx,
-                                   anticipar=modo == "commit")
+            total = sum(o.correccion() for o in elegidas), sum(len(o.correcciones) for o in elegidas)
+        resultado = comun.Registro(os.path.join(salida, f"3859_B_{sello}_resultado.csv"), COLUMNAS_RESULTADO, "operacion_id",
+                                   tx, anticipar=modo == "commit")
         try:
             if crear_tx is None:
                 env.cr.rollback()  # cierra la foto con la que se armó el plan
             externos = comun.Externos(env, intentos)
-            cuenta = recorrer(env, elegidas, hacer, tx, horario, candado, resultado, externos, modo == "prueba")
+            cuenta = recorrer(env, tienda, elegidas, hacer, tx, horario, candado, resultado, externos, modo == "prueba")
         finally:
             tx.terminar()
             resultado.cerrar()
     if modo == "prueba":
-        print("== Modo prueba: se deshizo todo.", flush=True)
+        print("== Modo prueba: cada operación se probó sola, contra la base de hoy, y se deshizo enseguida.")
+        if not op["volver"]:
+            print("   No sumar sus correcciones de costo: la de una operación puede depender de las anteriores.\n"
+                  f"   El total de la corrida en orden es el del informe: {total[0]:.2f} en {total[1]} línea(s).", flush=True)
     return cuenta
 
 

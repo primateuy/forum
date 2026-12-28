@@ -2,7 +2,8 @@
 
 Los busca por la causa (``asientos_corridos.sql``), no por una lista. Escribe la fecha en el asiento
 registrado, sin pasarlo a borrador: así no se rompen las conciliaciones. No toca el movimiento de
-stock ni la valuación. Son dos corridas que nunca se mezclan:
+stock ni la valuación. Las recepciones de cliente que tengan el mismo corrimiento no se corrigen: el
+informe las cuenta aparte. Son dos corridas que nunca se mezclan:
 
     dia   el asiento sólo cambia de día. Conserva el número.
     mes   el asiento cambia de mes. Toma el número siguiente del mes correcto y deja un hueco en el
@@ -28,20 +29,48 @@ Vuelta atrás: la misma orden de prueba o de commit, más FEC_VOLVER=/ruta/csv/.
 
 Opciones (una opción desconocida frena):
     FEC_MODO              informe (por defecto; no escribe y lo impide PostgreSQL), prueba (escribe y
-                          deshace todo al final) o commit (guarda de a una tanda).
+                          deshace, de a una tanda) o commit (guarda de a una tanda).
     FEC_CORRIDA           dia o mes. Obligatoria en prueba y commit.
     FEC_TIENDA            nombre completo o id del almacén. Obligatoria en prueba y commit.
     FEC_TOPE              máximo de asientos de la corrida. Obligatorio en prueba y commit.
-    FEC_ESPERADOS         cuántos tiene que haber. Obligatorio en commit.
-    FEC_MARGEN            diferencia admitida contra el conteo esperado, hasta 10. Obligatorio en commit.
-    FEC_TANDA             asientos por tanda, hasta 100 (por defecto 100).
+    FEC_ESPERADOS         cuántos se van a corregir, incluidos los de la lista. Obligatorio en commit.
+    FEC_INCLUIR           ids de asientos, separados por coma, marcados como posible validación a mano. Sin
+                          estar acá, esos quedan afuera. Exige tienda y corrida. Frena si alguno no es un
+                          asiento corrido y marcado, de esa tienda y esa corrida.
+    FEC_MARGEN            diferencia admitida contra el conteo esperado: hasta 10, y nunca más del 10 %
+                          (con menos de 10 esperados es 0). Obligatorio en commit.
+    FEC_TANDA             máximo de asientos por tanda, hasta 100 (por defecto 100). Empieza en 10 (3 en la
+                          de mes) y se ajusta sola: cada transacción apunta a segundo y medio.
     FEC_SALIDA            carpeta donde dejar los CSV, con la ruta completa. Obligatoria siempre.
-    FEC_VOLVER            CSV «antes» de una corrida: devuelve fecha, número e importes en dólares.
-                          Lleva los mismos modos, tope y conteo.
+    FEC_VOLVER            CSV «antes» o «resultado» de una corrida commit: devuelve fecha, número e importes en
+                          dólares de lo que guardó esa corrida. Tienen que estar los dos archivos, juntos y
+                          con sus nombres. Lleva los mismos modos, tope y conteo.
     FEC_FUERA_DE_HORARIO  1 = no mira la hora. Sólo en una base neutralizada.
 
+Cuánto puede esperar una caja:
+    informe           nada: no toma bloqueos.
+    corrida de día    nada por la numeración, que no cambia. Sólo espera quien concilie o cambie esos mismos
+                      asientos, lo que dura una tanda.
+    corrida de mes    quien cree un asiento en el mes al que pasan espera lo que dura una tanda, uno o
+                      dos segundos. Las ventas del día van a otro mes y no esperan.
+El máximo real sale al final. Si otra sesión tiene algo tomado, se espera 2 segundos, se suelta todo, se
+reintenta 3 veces y, si no, se saltea.
+
+Un asiento con la fecha del día en que se validó pudo validarlo una persona. No se toca: queda afuera y
+listado, salvo que su id esté en FEC_INCLUIR. Quedar afuera por esto no cambia el código de salida.
+
+Código de salida: 0 = todo hecho; 2 = freno; 3 = terminó, pero algo quedó salteado, deshecho, sin tocar o
+sin alcanzar (dice cuántos y por qué); 1 = error no previsto.
+
+Si se volvieron varias tiendas o corridas de mes, volver primero la última que se hizo: los números que
+liberó una los puede tener otra.
+
 En el CSV de resultado, cada asiento guardado tiene dos anotaciones: «por guardar» y «guardada».
-Vale la última. La vuelta atrás usa el CSV «antes» y mira en la base cuáles quedaron corregidos.
+Vale la última. La vuelta atrás toma del «resultado» lo que guardó esa corrida; de lo que quedó sin confirmar
+le pregunta a la base por su transacción y, si ya no la recuerda, no lo vuelve y lo lista.
+
+Al final se suma el diario entero y se compara con el del principio, sin contar lo que se registró en el
+medio. Si no da, termina con código 2 aunque lo guardado quede guardado.
 """
 import json
 import os
@@ -55,12 +84,16 @@ from odoo.addons.pos_sale_order_sync.scripts import comun
 from odoo.addons.pos_sale_order_sync.scripts.comun import Freno
 
 TANDA_MAXIMA = 100
+# Tomar un número es lo más lento: Odoo busca el último del mes por cada asiento.
+TANDA_INICIAL = {"dia": 10, "mes": 3}
+SEGUNDOS_TANDA = 1.5  # a lo que apunta cada transacción
 COLUMNAS_PREVIO = [
     "corrida", "asiento_id", "asiento", "tienda", "tienda_id", "operacion", "venta", "empresa_id", "diario_id",
-    "importe", "fecha_anterior", "fecha_nueva", "conciliado", "posible_manual", "lineas", "conciliaciones",
+    "importe", "fecha_anterior", "fecha_nueva", "conciliado", "posible_manual", "incluido_por_lista",
+    "motivo", "lineas", "conciliaciones",
 ]
 COLUMNAS_RESULTADO = [
-    "corrida", "asiento_id", "asiento_anterior", "asiento_nuevo", "tienda", "fecha_anterior", "fecha_nueva",
+    "corrida", "asiento_id", "incluido_por_lista", "asiento_anterior", "asiento_nuevo", "tienda", "fecha_anterior", "fecha_nueva",
     "dolares_antes", "dolares_despues", "resultado", "tanda", "transaccion", "detalle",
 ]
 
@@ -88,10 +121,12 @@ class Asiento:
         self.anterior, self.nueva = anterior, nueva  # fecha que tiene y fecha que va a tener
         self.extra = extra or {}
         self.motivo = None  # por qué no se toca
+        self.afuera = False  # posible validación a mano que no está en la lista
+        self.incluido = False  # lo es, y está en la lista
 
     def base(self):
-        return {"corrida": self.corrida, "asiento_id": self.id, "asiento_anterior": self.nombre, "tienda": self.tienda,
-                "fecha_anterior": self.anterior, "fecha_nueva": self.nueva}
+        return {"corrida": self.corrida, "asiento_id": self.id, "incluido_por_lista": "si" if self.incluido else "",
+                "asiento_anterior": self.nombre, "tienda": self.tienda, "fecha_anterior": self.anterior, "fecha_nueva": self.nueva}
 
 
 # --- Qué se va a hacer ----------------------------------------------------------------------------
@@ -142,6 +177,37 @@ def marcar_los_que_no_se_tocan(env, asientos):
     return tasas
 
 
+def leer_lista(texto):
+    """Los ids de FEC_INCLUIR, separados por coma."""
+    ids = [parte.strip() for parte in texto.split(",")] if texto else []
+    malos = [i for i in ids if not comun.NUMERO.fullmatch(i)]
+    if malos:
+        raise Freno(f"FEC_INCLUIR lleva ids separados por coma: «{malos[0]}» no es un id")
+    repetidos = sorted({i for i in ids if ids.count(i) > 1}, key=int)
+    if repetidos:
+        raise Freno(f"FEC_INCLUIR tiene ids repetidos: {', '.join(repetidos)}")
+    return [int(i) for i in ids]
+
+
+def apartar_posibles_manuales(env, asientos, lista, tienda, corrida):
+    """Lo que pudo validar una persona queda afuera, salvo que su id esté en la lista."""
+    propios = {a.id: a for a in asientos}
+    ajenos = [i for i in lista if i not in propios]
+    if ajenos:
+        otros = {a.id: a for a in buscar(env, ids=ajenos)}
+        raise Freno("FEC_INCLUIR: " + "; ".join(
+            f"{i} es de {otros[i].tienda}, corrida {otros[i].corrida}, y no de {tienda.name}, corrida {corrida}"
+            if i in otros else f"{i} no es un asiento corrido" for i in ajenos))
+    comunes = [i for i in lista if not propios[i].extra["posible_manual"]]
+    if comunes:
+        raise Freno(f"FEC_INCLUIR: {', '.join(map(str, comunes))} no están marcados como posible validación a mano, "
+                    "y ya entran sin la lista")
+    for a in asientos:
+        a.incluido = a.id in lista
+        if a.extra["posible_manual"] and not a.incluido:
+            a.afuera, a.motivo = True, "posible validación a mano: sólo se corrige si su id está en FEC_INCLUIR"
+
+
 def dolares(env, asientos):
     """Suma del debe en dólares de cada asiento."""
     if "amount_secondary" not in env["account.move.line"]._fields:
@@ -189,15 +255,42 @@ def foto(env, ids):
     return filas
 
 
-def totales_diarios(env, diarios):
-    """Debe y haber por diario y mes de todos los asientos registrados."""
-    env.flush_all()
+TABLAS_SIN_ALTAS = ("account_move", "account_move_line", "account_partial_reconcile", "account_full_reconcile")
+
+
+def altas_y_bajas(env):
+    """Filas contables agregadas y borradas por esta transacción, en toda la base."""
+    return {t: (n[0], n[2]) for t, n in comun.cambios_en_transaccion(env, TABLAS_SIN_ALTAS).items()}
+
+
+def punto_de_partida(env):
+    """(último id, ids anteriores que todavía no se ven).
+
+    Una venta en curso ya tiene reservado el id de su asiento, menor que el último, y se va a ver
+    recién cuando guarde: no existía al empezar.
+    """
+    env.cr.execute("SELECT coalesce(max(id), 0) FROM account_move")
+    hasta = env.cr.fetchone()[0]
+    env.cr.execute("SELECT i FROM generate_series(%s, %s) i WHERE NOT EXISTS (SELECT 1 FROM account_move m WHERE m.id = i)",
+                   [max(1, hasta - 20000), hasta])
+    return hasta, [f[0] for f in env.cr.fetchall()]
+
+
+def totales_diarios(env, diarios, partida):
+    """Debe, haber y líneas por diario y mes de los asientos registrados que ya existían en ``partida``.
+
+    Recorre el diario entero: se hace una vez antes y una después de la corrida, nunca con asientos
+    tomados. Dentro de cada tanda controlan ``comparar_fotos`` y ``altas_y_bajas``.
+    """
+    hasta, ausentes = partida
+    env.cr.execute("SELECT id FROM account_move WHERE id = ANY(%s)", [ausentes])
+    aparecidos = [f[0] for f in env.cr.fetchall()]
     env.cr.execute("""
-        SELECT l.journal_id, date_trunc('month', l.date)::date, sum(l.debit), sum(l.credit), count(DISTINCT l.move_id)
-        FROM account_move_line l
-        WHERE l.journal_id = ANY(%s) AND l.parent_state = 'posted'
-        GROUP BY 1, 2""", [list(diarios)])
-    return {(d, m): (debe, haber, n) for d, m, debe, haber, n in env.cr.fetchall()}
+        SELECT journal_id, date_trunc('month', date)::date, sum(debit), sum(credit), count(*)
+        FROM account_move_line
+        WHERE journal_id = ANY(%s) AND parent_state = 'posted' AND move_id <= %s AND move_id <> ALL(%s)
+        GROUP BY 1, 2""", [list(diarios), hasta, aparecidos])
+    return {f[:2]: f[2:] for f in env.cr.fetchall()}
 
 
 def comparar_fotos(antes, despues, corrida):
@@ -211,20 +304,22 @@ def comparar_fotos(antes, despues, corrida):
             raise Deshecha(f"cambió {tabla} {i}: {', '.join(otras)}")
 
 
-def comparar_totales(antes, despues, asientos, corrida):
-    """El total del diario es el mismo; por mes sólo se mueve lo que cambia de mes."""
+def diferencias_totales(antes, despues, movidos):
+    """El total del diario es el mismo, y por mes sólo se movió lo que guardó la corrida."""
     esperado = {clave: list(valores) for clave, valores in antes.items()}
-    if corrida == "mes":
-        for a in asientos:
-            for dia, signo in ((a.anterior, -1), (a.nueva, 1)):
-                fila = esperado.setdefault((a.extra["diario_id"], dia.replace(day=1)), [0, 0, 0])
-                fila[0] += signo * a.extra["debe"]
-                fila[1] += signo * a.extra["debe"]
-                fila[2] += signo
-    for clave in set(esperado) | set(despues):
-        x, y = esperado.get(clave, (0, 0, 0)), despues.get(clave, (0, 0, 0))
-        if any(float_compare(float(p), float(q), precision_digits=2) for p, q in zip(x, y)):
-            raise Deshecha(f"no da el total del diario {clave[0]} en {clave[1]:%Y-%m}: {y} y se esperaba {x}")
+    for a in movidos:
+        for dia, signo in ((a.anterior, -1), (a.nueva, 1)):
+            fila = esperado.setdefault((a.extra["diario_id"], dia.replace(day=1)), [0, 0, 0])
+            fila[0] += signo * a.extra["debe"]
+            fila[1] += signo * a.extra["debe"]
+            fila[2] += signo * a.extra["renglones"]
+    distintas = []
+    for clave in sorted(set(esperado) | set(despues)):
+        x = [float(v) for v in esperado.get(clave, (0, 0, 0))]
+        y = [float(v) for v in despues.get(clave, (0, 0, 0))]
+        if any(float_compare(p, q, precision_digits=2) for p, q in zip(x, y)):
+            distintas.append(f"{clave[1]:%Y-%m}: debe {y[0] - x[0]:+.2f}, haber {y[1] - x[1]:+.2f}, líneas {y[2] - x[2]:+.0f}")
+    return distintas
 
 
 # --- Escribir -------------------------------------------------------------------------------------
@@ -239,12 +334,23 @@ def tomar(env, asientos):
 
 
 def siguen_igual(env, asientos):
-    """Los que siguen corridos y con el mismo número que al armar el plan."""
-    ahora = {a.id: a for a in buscar(env, ids=[a.id for a in asientos])}
+    """Los que siguen corridos y con el mismo número que al armar el plan.
+
+    Mira sólo estos asientos y la venta de cada uno: repetir la búsqueda entera en cada tanda sería
+    recorrer todas las ventas con los asientos ya reservados.
+    """
+    env.cr.execute("""
+        SELECT am.id, am.name, am.date, am.state,
+               timezone('America/Montevideo', timezone('UTC', so.date_order))::date
+        FROM unnest(%s, %s) AS plan (asiento_id, operacion_id)
+        JOIN account_move am ON am.id = plan.asiento_id
+        JOIN stock_picking sp ON sp.id = plan.operacion_id
+        JOIN sale_order so ON so.id = sp.sale_id""",
+                   [[a.id for a in asientos], [a.extra["operacion_id"] for a in asientos]])
+    ahora = {f[0]: f[1:] for f in env.cr.fetchall()}
     quedan, salteados = [], []
     for a in asientos:
-        actual = ahora.get(a.id)
-        if actual and (actual.nombre, actual.corrida, actual.anterior, actual.nueva) == (a.nombre, a.corrida, a.anterior, a.nueva):
+        if ahora.get(a.id) == (a.nombre, a.anterior, "posted", a.nueva):
             quedan.append(a)
         else:
             salteados.append((a, "cambió desde que se armó el plan, o ya está corregido"))
@@ -253,19 +359,16 @@ def siguen_igual(env, asientos):
 
 def escribir_fechas(env, asientos, corrida):
     Move = env["account.move"].sudo()
-    if corrida == "dia":
-        por_fecha = defaultdict(list)
-        for a in asientos:
-            por_fecha[a.nueva].append(a.id)
-        for dia, ids in sorted(por_fecha.items()):
-            Move.browse(ids).write({"date": dia})
-        return
+    por_fecha = defaultdict(list)
     for a in asientos:
-        # Odoo rechaza la fecha si el número dice otro mes: se libera y toma el siguiente del mes correcto.
-        move = Move.browse(a.id)
-        move.write({"date": a.nueva, "name": "/"})
-        if move.name in (False, "/"):
-            move._compute_name()
+        por_fecha[a.nueva].append(a.id)
+    for dia, ids in sorted(por_fecha.items()):
+        # Odoo rechaza la fecha si el número dice otro mes: se libera y después toma el siguiente del correcto.
+        Move.browse(ids).write({"date": dia, "name": "/"} if corrida == "mes" else {"date": dia})
+    env.flush_all()
+    if corrida == "mes":
+        # Recién acá se retiene la numeración del mes: lo más tarde posible.
+        Move.browse([a.id for a in asientos])._compute_name()
 
 
 def controlar_valores(env, asientos, corrida, estimados):
@@ -286,30 +389,66 @@ def controlar_valores(env, asientos, corrida, estimados):
 
 
 def debe_por_asiento(env, asientos):
-    env.cr.execute("SELECT move_id, sum(debit) FROM account_move_line WHERE move_id = ANY(%s) GROUP BY 1",
+    env.cr.execute("SELECT move_id, sum(debit), count(*) FROM account_move_line WHERE move_id = ANY(%s) GROUP BY 1",
                    [[a.id for a in asientos]])
-    sumas = dict(env.cr.fetchall())
+    sumas = {f[0]: f[1:] for f in env.cr.fetchall()}
     for a in asientos:
-        a.extra["debe"] = sumas.get(a.id, 0)
+        a.extra["debe"], a.extra["renglones"] = sumas.get(a.id, (0, 0))
 
 
-def corregir(env, asientos, corrida):
+def corregir(env, asientos, corrida, tx):
     """Escribe una tanda ya reservada y comprueba el resultado. Devuelve los dólares antes y después."""
     tasas = marcar_los_que_no_se_tocan(env, asientos)
     if any(a.motivo for a in asientos):
         raise Deshecha(next(f"{a.nombre}: {a.motivo}" for a in asientos if a.motivo))
-    ids, diarios = [a.id for a in asientos], {a.extra["diario_id"] for a in asientos}
+    ids = [a.id for a in asientos]
     debe_por_asiento(env, asientos)
-    antes, totales, usd = foto(env, ids), totales_diarios(env, diarios), dolares(env, asientos)
+    antes, usd, altas = foto(env, ids), dolares(env, asientos), altas_y_bajas(env)
     estimados = dolares_estimados(env, asientos, tasas)
+    tx.desde = time.monotonic()
     escribir_fechas(env, asientos, corrida)
     comparar_fotos(antes, foto(env, ids), corrida)
-    comparar_totales(totales, totales_diarios(env, diarios), asientos, corrida)
+    if altas_y_bajas(env) != altas:
+        raise Deshecha("se agregaron o borraron asientos, líneas o conciliaciones")
     controlar_valores(env, asientos, corrida, estimados)
     return usd, dolares(env, asientos)
 
 
 # --- Volver atrás ---------------------------------------------------------------------------------
+
+def archivos_de_vuelta(ruta):
+    """Los dos CSV de una corrida: «antes» y «resultado». Alcanza con dar uno; tienen que estar los dos."""
+    for fin in ("_antes.csv", "_resultado.csv"):
+        if ruta.endswith(fin):
+            raiz = ruta[:-len(fin)]
+            for otro in ("_antes.csv", "_resultado.csv"):
+                if not os.path.isfile(raiz + otro):
+                    raise Freno(f"la vuelta atrás necesita los dos CSV de la corrida, y falta {raiz + otro}")
+            return raiz + "_antes.csv", raiz + "_resultado.csv"
+    raise Freno(f"FEC_VOLVER es el CSV «antes» o «resultado» de una corrida commit: «{ruta}»")
+
+
+def lo_que_guardo(ruta, tx):
+    """(ids guardados por esa corrida, {id: por qué no se vuelve}) según su CSV y, en lo dudoso, la base."""
+    ultimas = {}
+    for fila in comun.leer_csv(ruta, COLUMNAS_RESULTADO):
+        ultimas[int(fila["asiento_id"])] = fila
+    guardados, dudosos, estados = set(), {}, {}
+    for asiento_id, fila in ultimas.items():
+        if fila["resultado"] == "guardada":
+            guardados.add(asiento_id)
+        elif fila["resultado"] in ("por guardar", "sin confirmar"):
+            numero = int(fila["transaccion"])
+            if numero not in estados:
+                estados[numero] = tx.quedo_guardada(numero)
+            if estados[numero]:
+                guardados.add(asiento_id)
+            elif estados[numero] is False:
+                dudosos[asiento_id] = "no lo guardó esa corrida: se cortó antes"
+            else:
+                dudosos[asiento_id] = "quedó sin confirmar y la base ya no recuerda esa transacción: mirarlo a mano"
+    return guardados, dudosos
+
 
 def leer_vuelta(ruta):
     fecha = lambda texto: datetime.strptime(texto, "%Y-%m-%d").date()  # noqa: E731
@@ -327,30 +466,48 @@ def leer_vuelta(ruta):
 
 
 def siguen_corregidos(env, asientos):
-    """Sólo se devuelve lo que está como lo dejó la corrida y cuyo número viejo sigue libre."""
+    """Lo que está como lo dejó la corrida y cuyo número viejo está libre, o lo libera esta misma vuelta."""
+    Move = env["account.move"].sudo()
     quedan, salteados = [], []
     for a in asientos:
-        move = env["account.move"].sudo().browse(a.id)
-        cambia_numero = a.corrida == "mes"
-        if move.date != a.anterior or move.state != "posted" or (move.name == a.nombre) == cambia_numero:
+        move = Move.browse(a.id)
+        if move.date != a.anterior or move.state != "posted" or (move.name == a.nombre) == (a.corrida == "mes"):
             salteados.append((a, f"no está como lo dejó la corrida: {move.name}, {move.date}"))
-        elif cambia_numero and env["account.move"].sudo().search_count(
-                [("name", "=", a.nombre), ("journal_id", "=", a.extra["diario_id"]), ("id", "!=", a.id)]):
-            salteados.append((a, f"el número {a.nombre} ya lo tomó otro asiento"))
         else:
             quedan.append(a)
-    return quedan, salteados
+    # El número de uno lo puede tener otro que también vuelve: al sacar uno, el que lo esperaba tampoco puede.
+    while True:
+        ids, trabados = {a.id for a in quedan}, []
+        for a in quedan:
+            if a.corrida == "mes":
+                tiene = Move.search([("name", "=", a.nombre), ("journal_id", "=", a.extra["diario_id"])], limit=1)
+                if tiene and tiene.id not in ids:
+                    trabados.append((a, f"el número {a.nombre} ya lo tomó otro asiento, id {tiene.id}. Si es de otra tienda "
+                                        "de esta corrección, volver primero esa corrida y repetir"))
+        if not trabados:
+            return quedan, salteados
+        salteados += trabados
+        quedan = [a for a in quedan if a.id not in {t.id for t, _m in trabados}]
 
 
-def volver(env, asientos, corrida):
+def volver(env, asientos, corrida, tx):
     """Repone fecha y número, y comprueba contra el CSV los dólares y las conciliaciones."""
-    ids, diarios = [a.id for a in asientos], {a.extra["diario_id"] for a in asientos}
+    ids = [a.id for a in asientos]
     debe_por_asiento(env, asientos)
-    antes, totales, usd = foto(env, ids), totales_diarios(env, diarios), dolares(env, asientos)
+    antes, usd, altas = foto(env, ids), dolares(env, asientos), altas_y_bajas(env)
+    tx.desde = time.monotonic()
+    por_fecha = defaultdict(list)
     for a in asientos:
-        env["account.move"].sudo().browse(a.id).write(
-            {"date": a.nueva, "name": a.nombre} if corrida == "mes" else {"date": a.nueva})
+        por_fecha[a.nueva].append(a.id)
+    for dia, de_ese_dia in por_fecha.items():
+        env["account.move"].sudo().browse(de_ese_dia).write(
+            {"date": dia, "name": "/"} if corrida == "mes" else {"date": dia})
     env.flush_all()
+    if corrida == "mes":
+        # Primero se liberan todos: el número viejo de uno lo puede tener otro de esta misma tanda.
+        for a in asientos:
+            env["account.move"].sudo().browse(a.id).name = a.nombre
+        env.flush_all()
     for a in asientos:
         # Si la cotización guardada en su momento no es la de hoy, se repone la del CSV.
         for dato in a.extra["lineas"]:
@@ -360,7 +517,8 @@ def volver(env, asientos, corrida):
                 linea.write(viejos)
     despues = foto(env, ids)
     comparar_fotos(antes, despues, corrida)
-    comparar_totales(totales, totales_diarios(env, diarios), asientos, corrida)
+    if altas_y_bajas(env) != altas:
+        raise Deshecha("se agregaron o borraron asientos, líneas o conciliaciones")
     for a in asientos:
         fila = despues["account_move", a.id]
         if (fila["date"], fila["name"], fila["state"]) != (str(a.nueva), a.nombre, "posted"):
@@ -386,20 +544,30 @@ def punta_pendiente(env, parcial_id, ids):
 
 # --- Informe y archivos ---------------------------------------------------------------------------
 
-def imprimir_informe(env, asientos, tasas):
+def imprimir_informe(env, asientos, tasas, tienda_id=None):
     print("== Asientos corridos por tienda")
-    print(f"   {'id y tienda':<36} {'corrida':<8} {'asientos':>8} {'conciliados':>12} {'posible manual':>15} {'importe $':>13}")
+    print(f"   {'':<45} {'se corrigen':>31}   {'afuera, posible a mano':>24}   {'no se pueden':>12}")
+    print(f"   {'id y tienda':<36} {'corrida':<8} {'asientos':>8} {'concil.':>8} {'importe $':>13}   "
+          f"{'asientos':>10} {'importe $':>13}   {'asientos':>12}")
     grupos = defaultdict(list)
     for a in asientos:
         grupos[f"{a.tienda_id:>4} {a.tienda}", a.corrida].append(a)
     for (tienda, corrida), lista in [*sorted(grupos.items()),
                                      *((("TOTAL", c), [a for a in asientos if a.corrida == c]) for c in ("dia", "mes", "anio"))]:
-        print(f"   {tienda:<36} {corrida:<8} {len(lista):>8} {sum(a.extra['conciliado'] for a in lista):>12} "
-              f"{sum(a.extra['posible_manual'] for a in lista):>15} {sum(float(a.extra['importe']) for a in lista):>13.2f}")
+        si, afuera = [a for a in lista if not a.motivo], [a for a in lista if a.afuera]
+        print(f"   {tienda:<36} {corrida:<8} {len(si):>8} {sum(a.extra['conciliado'] for a in si):>8} "
+              f"{sum(float(a.extra['importe']) for a in si):>13.2f}   {len(afuera):>10} "
+              f"{sum(float(a.extra['importe']) for a in afuera):>13.2f}   {len(lista) - len(si) - len(afuera):>12}")
     no_tocan = [a for a in asientos if a.motivo]
     print(f"== No se tocan: {len(no_tocan)}")
     for a in no_tocan:
-        print(f"   {a.nombre}, {a.tienda}, {a.anterior} -> {a.nueva}: {a.motivo}")
+        print(f"   id {a.id}, {a.nombre}, {a.tienda}, {a.corrida}, {a.anterior} -> {a.nueva}: {a.motivo}")
+    recepciones = [f for f in comun.filas_sql(env, comun.leer_sql("asientos_corridos_conteo.sql"))
+                   if f["corrida"] == "recepciones" and (not tienda_id or f["tienda_id"] == tienda_id)]
+    print(f"== Recepciones de cliente con el asiento corrido: {sum(f['asientos'] for f in recepciones)}. "
+          "No se corrigen y no entran en ningún conteo de arriba")
+    for f in recepciones:
+        print(f"   {f['tienda_id']:>4} {f['tienda']:<36} {f['asientos']:>5} {f['importe_afuera']:>13.2f}")
     tocan = [a for a in asientos if not a.motivo]
     antes, despues = dolares(env, tocan), dolares_estimados(env, tocan, tasas)
     if tasas is None:
@@ -436,7 +604,8 @@ def escribir_previo(env, ruta, asientos):
         **{c: a.extra[c] for c in ("operacion", "venta", "empresa_id", "diario_id", "importe")},
         "corrida": a.corrida, "asiento_id": a.id, "asiento": a.nombre, "tienda": a.tienda, "tienda_id": a.tienda_id,
         "fecha_anterior": a.anterior, "fecha_nueva": a.nueva, "conciliado": "si" if a.extra["conciliado"] else "no",
-        "posible_manual": "si" if a.extra["posible_manual"] else "no",
+        "posible_manual": "si" if a.extra["posible_manual"] else "no", "incluido_por_lista": "si" if a.incluido else "",
+        "motivo": a.motivo,
         "lineas": json.dumps(lineas[a.id]), "conciliaciones": json.dumps(parciales[a.id]),
     } for a in asientos])
     archivo.cerrar()
@@ -446,17 +615,24 @@ def escribir_previo(env, ruta, asientos):
 
 class Corrida:
     def __init__(self, env, corrida, seleccionar, hacer, tx, horario, candado, resultado, externos, prueba):
+        self.guardados = []
         self.env, self.corrida, self.seleccionar, self.hacer = env, corrida, seleccionar, hacer
         self.tx, self.horario, self.candado = tx, horario, candado
         self.resultado, self.externos = resultado, externos
         self.guardado = "probada" if prueba else "guardada"
-        self.cuenta, self.hechos, self.tanda, self.en_curso = defaultdict(int), set(), 0, []
+        self.cuenta, self.hechos, self.tanda = defaultdict(int), set(), 0
+        self.reintentos, self.sobrante = comun.Reintentos(tx, horario), comun.Sobrante()
+        self.retuvo, self.duro, self.duro_ultima = 0.0, 0.0, 0.0
 
     def anotar(self, asientos, resultado, detalle=""):
         self.resultado.filas(self.filas(asientos, resultado, detalle))
-        self.contar(asientos, resultado)
+        self.contar(asientos, resultado, detalle)
 
-    def contar(self, asientos, resultado):
+    def contar(self, asientos, resultado, detalle=""):
+        if asientos:
+            self.sobrante.anotar(resultado, detalle, len(asientos))
+        if resultado == "guardada":
+            self.guardados += asientos
         for a in asientos:
             self.hechos.add(a.id)
             self.cuenta[resultado] += 1
@@ -467,35 +643,45 @@ class Corrida:
             "asiento_nuevo": (nombres or {}).get(a.id), "dolares_antes": (antes or {}).get(a.id),
             "dolares_despues": (despues or {}).get(a.id)} for a in asientos]
 
+    def intentar(self, asientos):
+        """Una tanda en una transacción propia. Devuelve (hechos, salteados con su motivo)."""
+        inicio, self.tx.desde = time.monotonic(), None
+        self.tx.empezar()
+        tomados, usados = tomar(self.env, asientos)
+        quedan, cambiados = self.seleccionar(self.env, tomados)
+        if not quedan:
+            self.tx.deshacer()  # suelta los asientos reservados
+            return quedan, usados + cambiados
+        comun.exigir_sin_bloqueo(self.env["account.move"].sudo().browse([a.id for a in quedan]).company_id)
+        self.externos.marcar()
+        configuracion = comun.Configuracion(self.env)
+        antes, despues = self.hacer(self.env, quedan, self.corrida, self.tx)
+        nombres = {a.id: self.env["account.move"].sudo().browse(a.id).name for a in quedan}
+        self.tx.asentar()
+        nuevos = self.externos.nuevos()
+        if nuevos:
+            raise Deshecha("iba a salir algo hacia afuera: " + "; ".join(nuevos))
+        if configuracion.cambiadas():
+            raise Deshecha("cambió alguna tabla de configuración")
+        self.resultado.guardar(self.filas(quedan, self.guardado, "", antes, despues, nombres))
+        self.duro_ultima = time.monotonic() - inicio
+        self.duro = max(self.duro, self.duro_ultima)
+        self.retuvo = max(self.retuvo, time.monotonic() - self.tx.desde)
+        self.contar(quedan, self.guardado)
+        return quedan, usados + cambiados
+
     def procesar(self, asientos):
-        """Una tanda en una transacción. Si falla, se deshace y se prueba de a uno."""
+        """Si la tanda falla, se deshace y se prueba de a uno."""
         self.candado.exigir()
         self.tanda += 1
-        inicio = time.monotonic()
         try:
-            self.tx.empezar()
-            tomados, usados = tomar(self.env, asientos)
-            quedan, cambiados = self.seleccionar(self.env, tomados)
-            if quedan:
-                comun.exigir_sin_bloqueo(self.env["account.move"].sudo().browse([a.id for a in quedan]).company_id)
-                self.externos.marcar()
-                configuracion = comun.huella_configuracion(self.env)
-                antes, despues = self.hacer(self.env, quedan, self.corrida)
-                nombres = {a.id: self.env["account.move"].sudo().browse(a.id).name for a in quedan}
-                self.tx.asentar()
-                nuevos = self.externos.nuevos()
-                if nuevos:
-                    raise Deshecha("iba a salir algo hacia afuera: " + "; ".join(nuevos))
-                if comun.huella_configuracion(self.env) != configuracion:
-                    raise Deshecha("cambió alguna tabla de configuración")
-                self.en_curso = quedan
-                self.resultado.guardar(self.filas(quedan, self.guardado, "", antes, despues, nombres))
-                self.contar(quedan, self.guardado)
-            else:
-                self.tx.deshacer()  # suelta los asientos reservados
+            quedan, salteados = self.reintentos.hacer(lambda: self.intentar(asientos))
         except Freno:
             self.tx.deshacer()
             raise
+        except comun.Ocupada as motivo:
+            self.anotar(asientos, "salteada", str(motivo))
+            return
         except Exception as error:  # noqa: BLE001 - una falla no pierde lo guardado ni corta el resto
             self.tx.deshacer()
             if self.tx.conexion_perdida():
@@ -512,21 +698,27 @@ class Corrida:
                 self.exigir_horario()
                 self.procesar([a])
             return
-        for a, motivo in usados + cambiados:
+        for a, motivo in salteados:
             self.anotar([a], "salteada", motivo)
-        print(f"   tanda {self.tanda}: {len(quedan)} {self.guardado}(s), {len(usados + cambiados)} salteada(s), "
-              f"{time.monotonic() - inicio:.1f} s", flush=True)
+        print(f"   tanda {self.tanda}: {len(quedan)} {self.guardado}(s), {len(salteados)} salteada(s), "
+              f"{self.duro_ultima if quedan else 0:.1f} s", flush=True)
 
     def exigir_horario(self):
         if not self.horario.abierto():
             raise CorteHorario(f"corte por horario a las {self.horario.ahora():%H:%M}")
 
-    def recorrer(self, asientos, tamano):
-        corte = None
+    def recorrer(self, asientos, maximo):
+        """Empieza con tandas chicas y las ajusta a lo que tarda la transacción entera, que apunta a segundo y medio."""
+        corte, i, tamano = None, 0, min(TANDA_INICIAL[self.corrida], maximo)
         try:
-            for i in range(0, len(asientos), tamano):
+            while i < len(asientos):
                 self.exigir_horario()
+                self.duro_ultima = 0.0
                 self.procesar(asientos[i:i + tamano])
+                i += tamano
+                if self.duro_ultima:
+                    entran = int(SEGUNDOS_TANDA / (self.duro_ultima / tamano))
+                    tamano = max(1, min(entran, tamano * 2, maximo))
         except CorteHorario as motivo:
             corte = str(motivo)
         except Freno as freno:
@@ -534,15 +726,21 @@ class Corrida:
             raise
         finally:
             try:
-                resuelto = self.resultado.resolver()
-                if resuelto:
-                    self.contar(self.en_curso, resuelto)
+                self.resultado.resolver()
+                for a in asientos:
+                    if a.id in self.resultado.resueltas and a.id not in self.hechos:  # se cortó antes de contarlo
+                        self.contar([a], self.resultado.resueltas[a.id], "se cortó al guardar")
                 self.tanda = 0
                 self.anotar([a for a in asientos if a.id not in self.hechos], "no alcanzada", corte or "la corrida se interrumpió")
             except Freno as freno:
                 print(f"   El CSV quedó incompleto: {freno}. Lo «por guardar» hay que mirarlo en la base.")
             print("== Resultado: " + ", ".join(f"{n} {r}" for r, n in self.cuenta.items() if n)
                   + (f". {corte}" if corte else "") + f"\n   Detalle: {self.resultado.ruta}", flush=True)
+            if self.cuenta["afuera"]:
+                print(f"   {self.cuenta['afuera']} quedaron afuera por posible validación a mano: sus ids están en el CSV.")
+            print(f"   La transacción más larga duró {self.duro:.1f} s y retuvo asientos {self.retuvo:.1f} s. "
+                  f"Reintentos por otra sesión: {self.reintentos.cantidad}.")
+            self.sobrante.imprimir()
         return {r: n for r, n in self.cuenta.items() if n}
 
 
@@ -552,7 +750,7 @@ class CorteHorario(Exception):
 
 def principal(env, entorno=None, ahora=None, crear_tx=None):
     op = comun.leer_opciones(os.environ if entorno is None else entorno, "FEC",
-                             textos=("corrida", "tienda", "salida", "volver"),
+                             textos=("corrida", "tienda", "salida", "volver", "incluir"),
                              enteros=("tope", "esperados", "margen", "tanda"))
     modo, corrida = op["modo"], op["corrida"]
     comun.exigir(op, "FEC", ["salida"])
@@ -562,6 +760,11 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
         comun.exigir(op, "FEC", ["esperados", "margen"])
     if corrida not in ("", "dia", "mes"):
         raise Freno(f"corrida desconocida «{corrida}»: dia o mes")
+    lista = leer_lista(op["incluir"])
+    if lista and op["volver"]:
+        raise Freno("la vuelta atrás no lleva FEC_INCLUIR: vuelve lo que corrigió esa corrida")
+    if lista and not (op["tienda"] and corrida):
+        raise Freno("FEC_INCLUIR exige FEC_TIENDA y FEC_CORRIDA")
     tamano = TANDA_MAXIMA if op["tanda"] is None else op["tanda"]
     if not 1 <= tamano <= TANDA_MAXIMA:
         raise Freno(f"FEC_TANDA va de 1 a {TANDA_MAXIMA}")
@@ -581,7 +784,15 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
 
     tasas = None
     if op["volver"]:
-        asientos = leer_vuelta(op["volver"])
+        antes, resultado_previo = archivos_de_vuelta(op["volver"])
+        asientos = leer_vuelta(antes)
+        try:
+            guardados, dudosos = lo_que_guardo(resultado_previo, tx)
+        except ValueError as error:
+            raise Freno(f"{resultado_previo} tiene un valor inválido: {error}") from error
+        asientos = [a for a in asientos if a.id in guardados or a.id in dudosos]
+        for a in asientos:
+            a.motivo = dudosos.get(a.id)
         if corrida and any(a.corrida != corrida for a in asientos):
             raise Freno(f"el CSV no es de la corrida {corrida}")
         if tienda and any(a.tienda_id != tienda.id for a in asientos):
@@ -590,21 +801,30 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
     else:
         asientos = buscar(env, tienda, corrida)
         tasas = marcar_los_que_no_se_tocan(env, asientos)
+        apartar_posibles_manuales(env, asientos, lista, tienda, corrida)
         seleccionar, hacer = siguen_igual, corregir
     repetidos = len(asientos) - len({a.id for a in asientos})
     if repetidos:
         raise Freno(f"{repetidos} asientos aparecen con más de una venta: revisarlos a mano")
-    print(f"   {len(asientos)} asientos")
+    a_corregir, afuera = [a for a in asientos if not a.motivo], [a for a in asientos if a.afuera]
+    if op["volver"]:
+        print(f"   {len(a_corregir)} asientos que guardó esa corrida, {len(asientos) - len(a_corregir)} dudosos que no se vuelven")
+    else:
+        print(f"   {len(asientos)} asientos corridos: {len(a_corregir)} a corregir, {len(afuera)} afuera por posible "
+              f"validación a mano, {len(asientos) - len(a_corregir) - len(afuera)} que no se pueden tocar")
+        if lista:
+            print(f"   Incluidos por lista: {len(lista)} ({', '.join(map(str, lista))})")
     companias = env["account.move"].sudo().browse([a.id for a in asientos]).exists().company_id
 
     if modo == "informe":
         if op["volver"]:
-            quedan, salteados = siguen_corregidos(env, asientos)
+            quedan, salteados = siguen_corregidos(env, a_corregir)
+            salteados += [(a, a.motivo) for a in asientos if a.motivo]
             print(f"   {len(quedan)} se pueden volver, {len(salteados)} no")
             for a, motivo in salteados:
                 print(f"   {a.nombre}: {motivo}")
         else:
-            imprimir_informe(env, asientos, tasas)
+            imprimir_informe(env, asientos, tasas, tienda.id if tienda else None)
             escribir_previo(env, os.path.join(salida, f"3859_C_{sello}_lista.csv"), asientos)
         print(f"== Fechas de bloqueo contable: {'; '.join(comun.fechas_de_bloqueo(companias)) or 'ninguna'}")
         comun.exigir_solo_lectura(env)
@@ -613,30 +833,40 @@ def principal(env, entorno=None, ahora=None, crear_tx=None):
         return {"asientos": len(asientos), "no se tocan": sum(1 for a in asientos if a.motivo)}
 
     if modo == "commit":
-        comun.controlar_conteo("asientos", len(asientos), op["esperados"], op["margen"])
+        comun.controlar_conteo("asientos a corregir", len(a_corregir), op["esperados"], op["margen"])
     comun.exigir_sin_bloqueo(companias)
     intocables = [a for a in asientos if a.motivo]
-    elegidos = [a for a in asientos if not a.motivo][:op["tope"]]
-    print(f"   Tope: {op['tope']}. Se recorren {len(elegidos)}, en tandas de {tamano}. No se tocan {len(intocables)}.")
+    elegidos = a_corregir[:op["tope"]]
+    print(f"   Tope: {op['tope']}. Se recorren {len(elegidos)}, en tandas de hasta {tamano}.")
 
     with comun.Candado(env) as candado, comun.sin_red() as intentos:
         if not op["volver"]:
             escribir_previo(env, os.path.join(salida, f"3859_C_{sello}_{corrida}_antes.csv"), elegidos)
-        resultado = comun.Registro(os.path.join(salida, f"3859_C_{sello}_{corrida}_resultado.csv"), COLUMNAS_RESULTADO, tx,
-                                   anticipar=modo == "commit")
+        resultado = comun.Registro(os.path.join(salida, f"3859_C_{sello}_{corrida}_resultado.csv"), COLUMNAS_RESULTADO, "asiento_id",
+                                   tx, anticipar=modo == "commit")
         try:
+            diarios = {a.extra["diario_id"] for a in elegidos}
+            partida = punto_de_partida(env)
+            totales = totales_diarios(env, diarios, partida)
             if crear_tx is None:
                 env.cr.rollback()  # cierra la foto con la que se armó el plan
             c = Corrida(env, corrida, seleccionar, hacer, tx, horario, candado, resultado, comun.Externos(env, intentos),
                         modo == "prueba")
             for a in intocables:
-                c.anotar([a], "no se toca", a.motivo)
+                c.anotar([a], "afuera" if a.afuera else "no se toca", a.motivo)
             cuenta = c.recorrer(elegidos, tamano)
+            env.flush_all()
+            distintas = diferencias_totales(totales, totales_diarios(env, diarios, partida), c.guardados)
+            if distintas:
+                raise Freno("el total del diario no da. Lo anotado como guardado ya está guardado. Pudo cambiarlo otra "
+                            "persona mientras corría: mirarlo antes de seguir con otra tienda. " + "; ".join(distintas))
+            print("   El total del diario es el mismo, y por mes sólo se movió lo guardado.", flush=True)
         finally:
             tx.terminar()
             resultado.cerrar()
     if modo == "prueba":
-        print("== Modo prueba: se deshizo todo.", flush=True)
+        print("== Modo prueba: cada tanda se probó sola y se deshizo enseguida. En la corrida de mes, los números nuevos "
+              "se repiten entre tandas: en el commit van a ser otros.", flush=True)
     return cuenta
 
 

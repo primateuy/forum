@@ -5,10 +5,14 @@ de opciones, modos, horario, candado, fechas de bloqueo, archivos CSV y control 
 hacia afuera.
 """
 import csv
+import hashlib
+import io
+import json
 import os
 import re
 import socket
-from contextlib import contextmanager
+from collections import Counter
+from contextlib import contextmanager, suppress
 from datetime import datetime, time
 from time import sleep
 
@@ -23,6 +27,12 @@ DESDE, HASTA = time(22, 30), time(23, 20)
 CANDADO = 3859001  # pg_try_advisory_xact_lock: compartido por los dos scripts
 MODOS = ("informe", "prueba", "commit")
 MARGEN_MAXIMO = 10
+ESPERA_BLOQUEO = "2s"  # cuánto se espera una fila o un número que tiene otra sesión
+REINTENTOS = (1, 2, 4)  # segundos entre un intento y el siguiente
+CHOQUES = ("40001", "40P01", "55P03")  # actualización simultánea, bloqueo cruzado y espera agotada
+# Con qué termina el proceso: 0 = todo hecho, 1 = error no previsto.
+CODIGO_FRENO, CODIGO_INCOMPLETA, CODIGO_VENDIENDO = 2, 3, 4
+SIN_HACER = ("salteada", "deshecha", "error", "sin confirmar", "no alcanzada", "no se toca")
 NUMERO = re.compile(r"[0-9]{1,9}")  # sólo cifras comunes: «²» también es un dígito para Python
 
 # Todo lo que se escribe acá termina, o puede terminar, en un tercero.
@@ -41,6 +51,66 @@ TABLAS_CONFIGURACION = (
 
 class Freno(Exception):
     """La corrida no puede empezar, o no puede seguir."""
+
+
+class Vendiendo(Freno):
+    """La tienda está vendiendo: pasar a la próxima y volver después."""
+
+
+class Ocupada(Exception):
+    """Otra sesión tenía tomado el diario o el stock en todos los intentos."""
+
+    DETALLE = "otra sesión tenía tomado el diario o el stock"
+
+
+def es_choque(error):
+    """¿Falló porque otra sesión tenía tomada una fila o un número? Mira también la causa."""
+    while error:
+        if isinstance(error, psycopg2.Error) and error.pgcode in CHOQUES:
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+class Reintentos:
+    """Repite lo que choca con otra sesión, soltando todo entre un intento y el siguiente."""
+
+    def __init__(self, tx, horario):
+        self.tx, self.horario, self.cantidad = tx, horario, 0
+
+    def hacer(self, accion):
+        for espera in (*REINTENTOS, None):
+            try:
+                return accion()
+            except Exception as error:
+                if not es_choque(error) or self.tx.conexion_perdida():
+                    raise
+                self.tx.deshacer()
+                if espera is None or not self.horario.abierto():
+                    raise Ocupada(Ocupada.DETALLE) from error
+                self.cantidad += 1
+                sleep(espera)
+        return None
+
+
+class Sobrante:
+    """Lo que quedó sin hacer, con cuántos y por qué, para decirlo en pantalla."""
+
+    def __init__(self):
+        self.motivos = Counter()
+
+    def anotar(self, resultado, detalle, cantidad=1):
+        if resultado in SIN_HACER:
+            self.motivos[resultado, detalle or ""] += cantidad
+
+    def imprimir(self):
+        if not self.motivos:
+            return
+        print(f"== ATENCIÓN: {sum(self.motivos.values())} quedaron sin hacer")
+        for (resultado, detalle), cantidad in self.motivos.most_common(20):
+            print(f"   {cantidad} {resultado}: {detalle[:200]}")
+        if len(self.motivos) > 20:
+            print("   … y más motivos en el CSV")
 
 
 # --- Opciones -------------------------------------------------------------------------------------
@@ -74,8 +144,10 @@ def exigir(op, prefijo, nombres):
 def controlar_conteo(nombre, encontradas, esperadas, margen):
     if margen > MARGEN_MAXIMO:
         raise Freno(f"el margen es {margen} y el máximo es {MARGEN_MAXIMO}: volver a contar")
+    # Con un margen fijo, en una tienda chica entraría cualquier conteo.
+    margen = min(margen, esperadas // 10)
     if abs(encontradas - esperadas) > margen:
-        raise Freno(f"{nombre}: hay {encontradas} y se esperaban {esperadas}, con margen {margen}")
+        raise Freno(f"{nombre}: hay {encontradas} y se esperaban {esperadas}, con margen {margen} (hasta el 10 %)")
 
 
 def buscar_tienda(env, texto):
@@ -189,8 +261,8 @@ class Transaccion:
 
     def empezar(self):
         self.env.invalidate_all()
-        # Que una fila tomada por otro proceso no nos deje esperando más allá del corte.
-        self.env.cr.execute("SET LOCAL lock_timeout = '15s'")
+        # Corta a propósito: mientras se espera algo de otra sesión, se retiene lo ya tomado.
+        self.env.cr.execute(f"SET LOCAL lock_timeout = '{ESPERA_BLOQUEO}'")
 
     def asentar(self):
         """Baja todo a la base, con las notas de seguimiento, sin guardar todavía."""
@@ -207,11 +279,11 @@ class Transaccion:
         self.env.cr.commit()
 
     def quedo_guardada(self, numero):
-        """True, False, o None si la base no contesta. Pregunta por otra conexión."""
+        """True, False, o None si la base no contesta o ya no lo recuerda. Pregunta por otra conexión."""
         try:
             with odoo.registry(self.env.cr.dbname)._db.cursor() as otra:
                 for _intento in range(10):
-                    otra.execute("SELECT txid_status(%s)", [numero])
+                    otra.execute("SELECT txid_status(%s)", [numero], log_exceptions=False)
                     estado = otra.fetchone()[0]
                     if estado != "in progress":
                         return {"committed": True, "aborted": False}.get(estado)
@@ -225,6 +297,7 @@ class Transaccion:
 
     def deshacer(self):
         self.env.clear()
+        self.env.cr.precommit.clear()
         self._sin_conexion(self.env.cr.rollback)
 
     def _sin_conexion(self, accion):
@@ -240,24 +313,15 @@ class Transaccion:
 
 
 class TransaccionPrueba(Transaccion):
-    """Modo prueba: escribe de verdad, acumula y al final deshace todo."""
+    """Modo prueba: cada unidad escribe de verdad y se deshace enseguida.
 
-    def empezar(self):
-        super().empezar()
-        self.env.cr.execute("SAVEPOINT unidad_3859")
+    No acumula: con todo en una sola transacción, cualquier otro asiento del mismo diario y mes, de
+    cualquier tienda, esperaba el número hasta el final de la prueba.
+    """
 
     def guardar(self):
         self.asentar()
-        self.env.cr.execute("RELEASE SAVEPOINT unidad_3859")
-
-    def deshacer(self):
-        self.env.clear()
-        self.env.cr.precommit.clear()
-        self._sin_conexion(lambda: self.env.cr.execute("ROLLBACK TO SAVEPOINT unidad_3859"))
-
-    def terminar(self):
-        self.env.clear()
-        self._sin_conexion(self.env.cr.rollback)
+        self.deshacer()
 
 
 def solo_lectura(env):
@@ -293,11 +357,44 @@ def sin_red():
         socket.socket.connect, socket.socket.connect_ex = originales
 
 
-def huella_configuracion(env):
+def cambios_en_transaccion(env, tablas):
+    """{tabla: (filas agregadas, cambiadas, borradas)} por esta transacción.
+
+    Lo lleva PostgreSQL en memoria: no recorre nada, y sirve mientras se tiene el diario tomado.
+    """
+    env.flush_all()
+    env.cr.execute("""
+        SELECT tablename, pg_stat_get_xact_tuples_inserted(oid), pg_stat_get_xact_tuples_updated(oid),
+               pg_stat_get_xact_tuples_deleted(oid)
+        FROM (SELECT tablename, format('%%I.%%I', schemaname, tablename)::regclass::oid AS oid
+              FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY(%s)) t""", [list(tablas)])
+    return {fila[0]: fila[1:] for fila in env.cr.fetchall()}
+
+
+class Configuracion:
+    """Comprueba que la transacción no cambió ninguna tabla de configuración.
+
+    La huella completa se toma antes de escribir. Después sólo se vuelve a mirar la tabla que tuvo
+    escrituras, que normalmente no es ninguna.
+    """
+
+    def __init__(self, env):
+        self.env = env
+        self.huella = huella_configuracion(env)
+        self.escrituras = cambios_en_transaccion(env, TABLAS_CONFIGURACION)
+
+    def cambiadas(self):
+        ahora = cambios_en_transaccion(self.env, TABLAS_CONFIGURACION)
+        tocadas = [t for t, n in ahora.items() if n != self.escrituras.get(t)]
+        despues = huella_configuracion(self.env, tocadas) if tocadas else {}
+        return sorted(t for t, h in despues.items() if h != self.huella.get(t))
+
+
+def huella_configuracion(env, tablas=TABLAS_CONFIGURACION):
     """Huella de cada tabla de configuración, para comprobar que nadie la tocó."""
     env.flush_all()
     env.cr.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY(%s)",
-                   [list(TABLAS_CONFIGURACION)])
+                   [list(tablas)])
     huella = {}
     for tabla in sorted(f[0] for f in env.cr.fetchall()):
         env.cr.execute(f'SELECT count(*), md5(string_agg(md5(t::text), \'\' ORDER BY md5(t::text))) FROM "{tabla}" t')
@@ -336,6 +433,9 @@ class Externos:
         return hallados
 
 
+HUELLA = "huella"  # última columna de los CSV
+
+
 # --- Archivos -------------------------------------------------------------------------------------
 
 def leer_sql(nombre):
@@ -350,38 +450,63 @@ def filas_sql(env, consulta, parametros=None):
 
 
 class Csv:
-    """CSV que nunca pisa uno anterior y queda en el disco en cada llamada, o frena."""
+    """CSV al que sólo se le agrega. Cada bloque entra entero o no entra, y queda en el disco.
+
+    La última columna encadena cada fila con la anterior: al leerlo se nota si falta, sobra o cambió
+    alguna. Nunca pisa un archivo anterior.
+    """
 
     def __init__(self, ruta, columnas):
-        self.ruta = ruta
+        self.ruta, self.columnas = ruta, list(columnas)
+        self.huella, self.largo = "", 0
         try:
-            self.archivo = open(ruta, "x", newline="", encoding="utf-8")
-            self.escritor = csv.DictWriter(self.archivo, fieldnames=columnas)
-            self.escritor.writeheader()
-            self._bajar()
+            self.descriptor = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o644)
         except OSError as error:
             raise Freno(f"no se puede escribir {ruta}: {error}") from error
+        self._bloque([[*self.columnas, HUELLA]], "")
 
-    def _bajar(self):
-        self.archivo.flush()
-        os.fsync(self.archivo.fileno())
+    @staticmethod
+    def encadenar(huella, valores):
+        return hashlib.sha256((huella + json.dumps(valores, ensure_ascii=False)).encode()).hexdigest()[:16]
 
     def fila(self, valores):
         self.filas([valores])
 
     def filas(self, lista):
+        huella, bloque = self.huella, []
+        for valores in lista:
+            sobran = set(valores) - set(self.columnas)
+            if sobran:
+                raise ValueError(f"columnas que no van en {self.ruta}: {sorted(sobran)}")
+            fila = ["" if valores.get(c) is None or valores.get(c) is False else str(valores[c]) for c in self.columnas]
+            huella = self.encadenar(huella, fila)
+            bloque.append([*fila, huella])
+        if bloque:
+            self._bloque(bloque, huella)
+
+    def _bloque(self, bloque, huella):
+        memoria = io.StringIO()
+        csv.writer(memoria).writerows(bloque)
+        datos = memoria.getvalue().encode("utf-8")
         try:
-            for valores in lista:
-                self.escritor.writerow({k: "" if v is None or v is False else v for k, v in valores.items()})
-            self._bajar()
-        except OSError as error:
-            raise Freno(f"no se puede escribir {self.ruta}: {error}") from error
+            pendiente = datos
+            while pendiente:
+                pendiente = pendiente[self._escribir(pendiente):]
+            os.fsync(self.descriptor)
+        except BaseException as error:
+            with suppress(OSError):
+                os.ftruncate(self.descriptor, self.largo)  # sin medias filas
+            if isinstance(error, OSError):
+                raise Freno(f"no se puede escribir {self.ruta}: {error}") from error
+            raise
+        self.huella, self.largo = huella, self.largo + len(datos)
+
+    def _escribir(self, datos):
+        return os.write(self.descriptor, datos)
 
     def cerrar(self):
-        try:
-            self.archivo.close()
-        except OSError:
-            pass  # lo que se pudo escribir ya está en el disco
+        with suppress(OSError):  # lo que se pudo escribir ya está en el disco
+            os.close(self.descriptor)
 
 
 class Registro(Csv):
@@ -392,15 +517,17 @@ class Registro(Csv):
     contesta, queda «sin confirmar». De cada unidad vale la última anotación.
     """
 
-    def __init__(self, ruta, columnas, tx, anticipar):
+    def __init__(self, ruta, columnas, clave, tx, anticipar):
         super().__init__(ruta, columnas)
-        self.tx, self.anticipar = tx, anticipar
+        self.clave, self.tx, self.anticipar = clave, tx, anticipar
         self.pendiente = None  # (número de transacción, filas): anotado y sin confirmar
+        self.resueltas = {}  # {id: último resultado anotado} de lo que pasó por una transacción
 
     def guardar(self, filas):
         if not self.anticipar:
             self.tx.guardar()
             self.filas(filas)
+            self.resueltas.update({f[self.clave]: f["resultado"] for f in filas})
             return
         numero = self.tx.identificar()
         self.filas([{**f, "resultado": "por guardar", "transaccion": numero} for f in filas])
@@ -419,12 +546,14 @@ class Registro(Csv):
         numero, filas = self.pendiente
         self.filas([{**f, "transaccion": numero, "resultado": resultado or f["resultado"],
                      "detalle": detalle or f.get("detalle")} for f in filas])
+        # En este orden: si algo corta acá, o sigue pendiente o ya figura como resuelta.
+        self.resueltas.update({f[self.clave]: resultado or f["resultado"] for f in filas})
         self.pendiente = None
 
     def resolver(self):
-        """Al terminar: qué pasó con lo que quedó anotado y sin confirmar. Devuelve su resultado."""
+        """Al terminar: qué pasó con lo que quedó anotado y sin confirmar."""
         if not self.pendiente:
-            return None
+            return
         numero, filas = self.pendiente
         self.tx.deshacer()  # si no llegó a guardar, que deje de estar en curso
         resultado, detalle = {
@@ -433,19 +562,33 @@ class Registro(Csv):
             None: ("sin confirmar", "la base no contesta: mirar si quedó"),
         }[self.tx.quedo_guardada(numero)]
         self._confirmar(resultado, f"se cortó al guardar; {detalle}")
-        return resultado
 
 
 def leer_csv(ruta, columnas):
+    """Las filas, después de comprobar que nadie las cambió.
+
+    Sólo perdona la última si quedó a medio escribir, que es lo que deja un proceso muerto de golpe:
+    esa se descarta y vale la anterior. Cualquier otra fila que no cierre frena.
+    """
     try:
-        with open(ruta, newline="", encoding="utf-8") as archivo:
-            lector = csv.DictReader(archivo)
-            faltan = set(columnas) - set(lector.fieldnames or [])
-            if faltan:
-                raise Freno(f"a {ruta} le faltan columnas: {', '.join(sorted(faltan))}")
-            return list(lector)
-    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        with open(ruta, newline="", encoding="utf-8", errors="replace") as archivo:
+            texto = archivo.read()
+        filas = list(csv.reader(io.StringIO(texto, newline="")))
+    except (OSError, csv.Error) as error:
         raise Freno(f"no se puede leer {ruta}: {error}") from error
+    if not filas or filas[0] != [*columnas, HUELLA]:
+        raise Freno(f"{ruta} no es un CSV de esta versión del script: no tiene sus columnas")
+    entero = texto.endswith("\r\n")
+    huella, buenas = "", []
+    for numero, fila in enumerate(filas[1:], 2):
+        huella = Csv.encadenar(huella, fila[:-1])
+        if len(fila) != len(columnas) + 1 or fila[-1] != huella:
+            if numero == len(filas) and not entero:
+                print(f"   La última fila de {ruta} quedó a medio escribir: se descarta y se mira la base.")
+                break
+            raise Freno(f"{ruta} fue cambiado: no cierra la fila {numero}")
+        buenas.append(dict(zip(columnas, fila)))
+    return buenas
 
 
 def sello(modo):
@@ -462,12 +605,17 @@ def carpeta_de_salida(texto):
 
 
 def ejecutar(principal, env):
-    """Entrada desde ``odoo-bin shell``: un freno termina con código 2 y sin traza."""
+    """Entrada desde ``odoo-bin shell``: termina sin traza y con un código que dice cómo salió."""
+    codigo = CODIGO_FRENO
     try:
-        principal(env)
+        cuenta = principal(env)
+        if any(cuenta.get(resultado) for resultado in SIN_HACER):
+            print(f"== Termina con código {CODIGO_INCOMPLETA}: quedó algo sin hacer.", flush=True)
+            raise SystemExit(CODIGO_INCOMPLETA)
         return
     except Freno as freno:
         motivo = str(freno)
+        codigo = CODIGO_VENDIENDO if isinstance(freno, Vendiendo) else CODIGO_FRENO
     except KeyboardInterrupt:
         motivo = "interrumpida desde el teclado"
     except (psycopg2.OperationalError, psycopg2.InterfaceError) as error:
@@ -477,4 +625,4 @@ def ejecutar(principal, env):
     except psycopg2.Error:
         pass
     print(f"FRENO: {motivo}", flush=True)
-    raise SystemExit(2)
+    raise SystemExit(codigo)

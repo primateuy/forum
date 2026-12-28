@@ -1,11 +1,15 @@
+import contextlib
 import errno
+import io
 import os
 import socket
-from datetime import date, datetime
-from unittest.mock import patch
+from datetime import date, datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 import psycopg2
+import pytz
 
+from odoo.exceptions import UserError
 from odoo.tests import tagged
 from odoo.tools import mute_logger
 
@@ -126,8 +130,15 @@ class TestScriptAcumuladas(ComunScripts):
 
     def test_frena_si_el_conteo_no_es_el_esperado(self):
         entrega, _r = self._venta([(self.product, 2)], DIA)
-        with self.assertRaisesRegex(comun.Freno, "entregas: hay 1 y se esperaban 3, con margen 1"):
-            self._commit(3, 0, margen=1)
+        with self.assertRaisesRegex(comun.Freno, "entregas: hay 1 y se esperaban 3, con margen 0"):
+            self._commit(3, 0, margen=10)  # con menos de 10 no hay margen
+        with self.assertRaisesRegex(comun.Freno, "entregas: hay 1 y se esperaban 0, con margen 0"):
+            self._commit(0, 0, margen=10)
+        comun.controlar_conteo("x", 97, 100, 3)
+        comun.controlar_conteo("x", 28, 30, 10)
+        for encontradas, esperadas, margen in ((96, 100, 3), (26, 30, 10), (189, 200, 10)):
+            with self.subTest(esperadas=esperadas), self.assertRaises(comun.Freno):
+                comun.controlar_conteo("x", encontradas, esperadas, margen)
         self.assertEqual(entrega.state, "confirmed")
 
     def test_frena_fuera_de_horario(self):
@@ -166,7 +177,7 @@ class TestScriptAcumuladas(ComunScripts):
     def test_corte_por_horario_guarda_lo_hecho_y_se_retoma(self):
         _e, primera = self._venta([(self.product, -1)], DIA)
         _e, segunda = self._venta([(self.product, -1)], DIA)
-        horas = iter([a_las(23, 19)()] * 2)
+        horas = iter([a_las(23, 19)()] * 4)  # al empezar, y antes de la primera
         cuenta = self._commit(0, 2, ahora=lambda: next(horas, a_las(23, 20)()))
         self.assertEqual(cuenta, {"guardada": 1, "no alcanzada": 1})
         self.assertEqual((primera.state, segunda.state), ("done", "assigned"))
@@ -216,6 +227,51 @@ class TestScriptAcumuladas(ComunScripts):
                 self.assertEqual(segunda.state, "done")
                 self.assertEqual(anotado, ["por guardar", "guardada", "por guardar", "guardada"])
 
+    def test_corte_entre_la_confirmacion_y_la_cuenta(self):
+        """Ya está anotada «guardada»: no puede terminar como «no alcanzada»."""
+        _e, primera = self._venta([(self.product, -1)], DIA)
+        _e, segunda = self._venta([(self.product, -1)], DIA)
+        original = comun.Registro._confirmar
+
+        def confirmar(registro, *args):
+            original(registro, *args)
+            raise KeyboardInterrupt()
+
+        with patch.object(comun.Registro, "_confirmar", confirmar), self.assertRaisesRegex(comun.Freno, "teclado"):
+            self._commit(0, 2)
+        self.assertEqual((primera.state, segunda.state), ("done", "assigned"))
+        self.assertEqual([(f["operacion_id"], f["resultado"]) for f in self.csv("commit_resultado")], [
+            (str(primera.id), "por guardar"), (str(primera.id), "guardada"), (str(segunda.id), "no alcanzada")])
+        self.assertIn("1 guardada, 1 no alcanzada", self.texto)
+        self.assertEqual(self._commit(0, 1, volver=self.ruta), {"guardada": 1})
+
+    def test_linea_con_valor_cero(self):
+        """Odoo no crea asiento: ni validar ni volver lo pueden exigir, tampoco después de un corte."""
+        self.product.sudo().with_company(self.company).with_context(disable_auto_svl=True).standard_price = 0
+        _e, recepcion = self._venta([(self.product, -1)], DIA)
+        self.assertEqual(self._commit(0, 1), {"guardada": 1})
+        self.assertFalse(recepcion.move_ids.account_move_ids)
+        self.assertTrue(recepcion.move_ids.stock_valuation_layer_ids)
+        self.csv("commit_resultado")
+        self.assertEqual(self._commit(0, 1, volver=self.ruta), {"guardada": 1})
+        _p, segunda, anotado = self._cortar(despues=psycopg2.OperationalError("se cayó"), contesta=False)
+        self.assertEqual((segunda.state, anotado[-1]), ("done", "sin confirmar"))
+        self.assertEqual(self._commit(0, 2, volver=self.ruta), {"guardada": 2})
+
+    def test_avisa_si_el_costo_no_se_puede_estimar(self):
+        estandar = self.env["product.product"].create({
+            "name": "Estándar 3859", "detailed_type": "product", "standard_price": 100.0,
+            "categ_id": self.env["product.category"].create({
+                "name": "Estándar 3859", "property_cost_method": "standard", "property_valuation": "real_time"}).id})
+        _e, recepcion = self._venta([(estandar, -1)], DIA)
+        self.correr("informe", tienda=self.warehouse.id)
+        self.assertIn(f"1 operación(es) traen productos cuyo costo no es FIFO ni promedio. Sus correcciones no están "
+                      f"estimadas: {recepcion.name}", self.texto)
+        self._venta([(self.otro, -1)], DIA)
+        recepcion.action_cancel()
+        self.correr("informe", tienda=self.warehouse.id)
+        self.assertNotIn("no están estimadas", self.texto)
+
     def test_corte_justo_antes_de_guardar(self):
         _p, segunda, anotado = self._cortar(antes=KeyboardInterrupt())
         self.assertEqual(segunda.state, "assigned")
@@ -237,18 +293,29 @@ class TestScriptAcumuladas(ComunScripts):
         self.assertEqual(self._commit(0, 2, volver=ruta), {"guardada": 1, "salteada": 1})
         self.assertFalse(segunda.move_ids.returned_move_ids)
 
-    def _disco_lleno(self, desde):
-        """El disco se llena a partir de la escritura número ``desde`` del CSV de resultado."""
-        original, veces = comun.Registro._bajar, []
+    def _disco_lleno(self, desde, bytes_escritos=0):
+        """El disco se llena en el bloque número ``desde`` del CSV de resultado, con parte ya escrita."""
+        original, veces = comun.Csv._escribir, []
 
-        def bajar(registro):
+        def escribir(registro, datos):
             if isinstance(registro, comun.Registro):
                 veces.append(1)
                 if len(veces) >= desde:
+                    original(registro, datos[:bytes_escritos])
                     raise OSError(errno.ENOSPC, "No queda espacio en el disco")
-            return original(registro)
+            return original(registro, datos)
 
-        return patch.object(comun.Registro, "_bajar", bajar)
+        return patch.object(comun.Csv, "_escribir", escribir)
+
+    def test_un_bloque_entra_entero_o_no_entra(self):
+        """Con el disco lleno en cualquier punto de la segunda anotación, vale la primera."""
+        for punto in (0, 1, 40, 90, 130):
+            with self.subTest(punto=punto):
+                _e, recepcion = self._venta([(self.product, -1)], DIA)
+                with self._disco_lleno(3, punto), self.assertRaisesRegex(comun.Freno, "No queda espacio"):
+                    self._commit(0, 1)
+                self.assertEqual(recepcion.state, "done")
+                self.assertEqual([f["resultado"] for f in self.csv("commit_resultado")], ["por guardar"])
 
     def test_si_no_se_puede_anotar_no_se_guarda(self):
         _e, recepcion = self._venta([(self.product, -1)], DIA)
@@ -267,6 +334,175 @@ class TestScriptAcumuladas(ComunScripts):
         self.assertEqual(filas[0]["resultado"], "por guardar")
         self.assertEqual(filas[0]["asiento"], recepcion.move_ids.account_move_ids.name)
         self.assertEqual(self._commit(0, 1, volver=self.ruta), {"guardada": 1})
+
+    def test_una_fila_cortada_no_tapa_a_la_sana(self):
+        """La confirmación quedó por la mitad, en cualquier punto: vale la «por guardar» y se mira la base."""
+        _e, recepcion = self._venta([(self.product, -1), (self.otro, -1)], DIA)
+        self._commit(0, 1)
+        self.csv("commit_resultado")
+        with open(self.ruta, "rb") as archivo:
+            datos = archivo.read()
+        # Encabezado, dos «por guardar» y dos «guardada».
+        limites = [i + 2 for i in range(len(datos)) if datos[i:i + 2] == b"\r\n"]
+        self.assertEqual(len(limites), 5)
+        for corte in range(limites[2], limites[4] - 2):
+            with open(self.ruta, "wb") as archivo:
+                archivo.write(datos[:corte])
+            with contextlib.redirect_stdout(io.StringIO()):
+                (vuelta,) = script.leer_vuelta(self.ruta)
+            self.assertEqual((len(vuelta.lineas), vuelta.dudosa), (2, True), f"cortado en el byte {corte}")
+        self.assertEqual(self._commit(0, 1, volver=self.ruta), {"guardada": 1})
+        self.assertEqual(set(recepcion.move_ids.returned_move_ids.mapped("state")), {"done"})
+
+    def test_una_fila_cambiada_en_el_medio_frena(self):
+        self._venta([(self.product, -1)], DIA)
+        self._commit(0, 1)
+        self.csv("commit_resultado")
+        with open(self.ruta, encoding="utf-8", newline="") as archivo:
+            texto = archivo.read()
+        with open(self.ruta, "w", encoding="utf-8", newline="") as archivo:
+            archivo.write(texto.replace("por guardar", "por guardaX", 1))
+        with self.assertRaisesRegex(comun.Freno, "no cierra la fila 2"):
+            self._commit(0, 1, volver=self.ruta)
+
+    # --- Otras sesiones ---
+
+    def test_un_choque_se_reintenta_y_si_sigue_se_saltea(self):
+        _e, recepcion = self._venta([(self.product, -1)], DIA)
+        original, veces = Picking.button_validate, []
+
+        def validar(pickings):
+            veces.append(1)
+            if len(veces) <= choques:
+                raise UserError("envuelto") from psycopg2.errors.lookup("55P03")("canceling statement due to lock timeout")
+            return original(pickings)
+
+        # psycopg2 no deja armar un error con su código: se lo pone la clase.
+        with patch.object(Picking, "button_validate", validar), patch.object(comun, "sleep"), \
+                patch.object(comun, "es_choque", lambda e: "envuelto" in str(e)):
+            choques = 4
+            self.assertEqual(self._commit(0, 1), {"salteada": 1})
+            self.assertIn("1 quedaron pendientes por choque con otra sesión: repetir el informe", self.texto)
+            self.assertFalse([m for m in recepcion.message_ids if "No se pudo validar" in (m.body or "")])
+            veces.clear()
+            choques = 2
+            self.assertEqual(self._commit(0, 1), {"guardada": 1})
+            self.assertIn("Reintentos por otra sesión: 2", self.texto)
+
+    def test_reconoce_un_choque_de_verdad(self):
+        _e, recepcion = self._venta([(self.product, -1)], DIA)
+        with self.registry._db.cursor() as otra:
+            otra.execute("SELECT id FROM ir_cron ORDER BY id LIMIT 1 FOR UPDATE")  # una fila que el test no toca
+            cron = otra.fetchone()[0]
+            with self.env.cr.savepoint():
+                self.env.cr.execute("SET LOCAL lock_timeout = '50ms'")
+                with self.assertRaises(UserError) as capturado, mute_logger("odoo.sql_db"):
+                    try:
+                        self.env.cr.execute("UPDATE ir_cron SET write_date = write_date WHERE id = %s", [cron])
+                    except psycopg2.Error as error:
+                        raise UserError("envuelto") from error
+        self.assertTrue(comun.es_choque(capturado.exception))
+        self.assertFalse(comun.es_choque(UserError("otra cosa")))
+
+    # --- La tienda está vendiendo ---
+
+    def _caja(self, minutos=None, llegada=None, tienda=None, abierta=True):
+        """Caja de la tienda, con una venta hace ``minutos`` (la llegada al servidor puede ser otra)."""
+        tipo = self.env["sale.order.type"].create({
+            "name": "Franquicia 3859", "warehouse_id": (tienda or self.warehouse).id, "company_id": self.company.id})
+        ticket = self._ticket(self.env["sale.order"])
+        ticket.config_id.tipo_pedido_venta_id = tipo
+        self.env.flush_all()
+        ahora = a_las(22, 45)().astimezone(pytz.utc).replace(tzinfo=None)
+        if minutos is None:
+            self.env.cr.execute("DELETE FROM pos_order WHERE id = %s", [ticket.id])
+        else:
+            hora = ahora - timedelta(minutes=minutos)
+            self.env.cr.execute("UPDATE pos_order SET date_order = %s, create_date = %s WHERE id = %s", [
+                hora, ahora - timedelta(minutes=llegada if llegada is not None else minutos), ticket.id])
+        self.env.cr.execute("UPDATE pos_session SET state = %s WHERE id = %s", [
+            "opened" if abierta else "closed", ticket.session_id.id])
+        self.env.invalidate_all()
+        return ticket
+
+    def test_no_empieza_si_la_tienda_esta_vendiendo(self):
+        _e, recepcion = self._venta([(self.product, -1)], DIA)
+        self._caja(minutos=14)
+        for correr in (self._prueba, lambda: self._commit(0, 1)):
+            with self.assertRaisesRegex(comun.Vendiendo, "Tienda 3859 está vendiendo: última venta 29/12 22:31"):
+                correr()
+        self.assertEqual(recepcion.state, "assigned")
+        self.correr("informe", tienda=self.warehouse.id)  # el informe no frena
+        self.assertRegex(self.texto, r"Tienda 3859 +cajas abiertas: 1. Última venta: 29/12 22:31")
+
+    def test_vale_la_hora_en_que_la_venta_llego_al_servidor(self):
+        self._venta([(self.product, -1)], DIA)
+        self._caja(minutos=180, llegada=5)
+        with self.assertRaisesRegex(comun.Vendiendo, "22:40"):
+            self._commit(0, 1)
+
+    def test_ventas_que_no_frenan(self):
+        otra = self.env["stock.warehouse"].create({"name": "Otra 3859", "code": "O3859", "company_id": self.company.id})
+        self._caja(minutos=16)  # hace más de 15 minutos
+        self._caja()  # caja abierta sin ventas
+        self._caja(minutos=2, abierta=False)  # ya cerró
+        self._caja(minutos=2, tienda=otra)  # otra tienda
+        self._venta([(self.product, -1)], DIA)
+        self.assertEqual(self._commit(0, 1), {"guardada": 1})
+
+    def test_una_venta_en_el_medio_para_limpio_y_se_retoma(self):
+        _e, primera = self._venta([(self.product, -1)], DIA)
+        _e, segunda = self._venta([(self.product, -1)], DIA)
+        original = script.validar_operacion
+
+        def validar(*args):
+            datos = original(*args)
+            self._caja(minutos=0)  # entra una venta mientras se valida la primera
+            return datos
+
+        with patch.object(script, "validar_operacion", validar), patch.object(comun.Externos, "nuevos", lambda e: []), \
+                self.assertRaisesRegex(comun.Vendiendo, "está vendiendo"):
+            self._commit(0, 2)
+        self.assertEqual((primera.state, segunda.state), ("done", "assigned"))
+        self.assertEqual([f["resultado"] for f in self.csv("commit_resultado")], ["por guardar", "guardada", "no alcanzada"])
+        mas_tarde = a_las(23, 5)
+        self.assertEqual(self._commit(0, 1, ahora=mas_tarde), {"guardada": 1})
+
+    # --- Cómo termina ---
+
+    def test_codigos_de_salida(self):
+        casos = (({"guardada": 2}, None), ({"entrega": 1}, None), ({"guardada": 1, "salteada": 1}, 3), ({"error": 1}, 3),
+                 (comun.Freno("x"), 2), (comun.Vendiendo("x"), 4), (KeyboardInterrupt(), 2))
+        for que, codigo in casos:
+            def principal(_env, que=que):
+                if isinstance(que, BaseException):
+                    raise que
+                return que
+
+            with self.subTest(que=que), contextlib.redirect_stdout(io.StringIO()):
+                cr = MagicMock()
+                if codigo is None:
+                    comun.ejecutar(principal, MagicMock(cr=cr))
+                    continue
+                with self.assertRaisesRegex(SystemExit, str(codigo)):
+                    comun.ejecutar(principal, MagicMock(cr=cr))
+
+    def test_en_la_prueba_cada_operacion_se_estima_sola(self):
+        """La segunda devolución depende de la primera en la corrida, y no en la prueba."""
+        costo = self.product.sudo().with_company(self.company).with_context(disable_auto_svl=True)
+        vendida, _r = self._venta([(self.product, 1)], DIA)
+        vendida._franquicia_validar_entrega(fecha_contable=DIA.date())
+        costo.standard_price = 130
+        self._venta([(self.product, -1)], DIA)
+        self._venta([(self.product, -1)], DIA)
+        self._prueba()
+        self.assertEqual([f["correccion_real"] for f in self.csv("prueba_resultado")], ["-30.0", "-30.0"])
+        self.assertIn("Correcciones de costo: 2 de 2 dieron lo estimado", self.texto)
+        self.assertIn("No sumar sus correcciones", self.texto)
+        self.assertIn("es el del informe: -30.00 en 1 línea", self.texto)
+        self._commit(0, 2)
+        ultimas = {f["operacion_id"]: f for f in self.csv("commit_resultado")}
+        self.assertEqual([f["correccion_real"] for f in ultimas.values()], ["-30.0", ""])
 
     def test_saltea_lo_que_otro_cambio_en_el_medio(self):
         _e, validada = self._venta([(self.product, -1)], DIA)

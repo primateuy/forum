@@ -1,3 +1,4 @@
+import os
 from datetime import date, datetime
 from unittest.mock import patch
 
@@ -25,7 +26,8 @@ class TestScriptFechas(ComunScripts):
         cls.divisa = "secondary_currency_id" in cls.company._fields and cls.company.sudo().secondary_currency_id
         if cls.divisa:
             Tasa = cls.env["res.currency.rate"].sudo()
-            dias = [date(2026, 10, 30), date(2026, 10, 31), date(2026, 11, 1), date(2026, 11, 2), date(2026, 11, 3), date(2026, 11, 5)]
+            dias = [date(2026, 10, 30), date(2026, 10, 31), date(2026, 11, 1), date(2026, 11, 2), date(2026, 11, 3),
+                    date(2026, 11, 30), date(2026, 12, 1), date(2026, 11, 5)]
             Tasa.search([("currency_id", "=", cls.divisa.id), ("name", "in", dias)]).unlink()
             Tasa.create([{"currency_id": cls.divisa.id, "company_id": cls.company.id, "name": d, "rate": 1 / (40 + i)}
                          for i, d in enumerate(dias[:-1])])
@@ -83,9 +85,84 @@ class TestScriptFechas(ComunScripts):
         if not self.divisa:
             self.skipTest("sin moneda secundaria")
         asiento = self._corrido(datetime(2026, 11, 6, 1, 0))  # del 5/11, sin cotización
-        self.assertEqual(self._commit("dia", 1), {"no se toca": 1})
+        self.assertEqual(self._commit("dia", 0), {"no se toca": 1})
         self.assertEqual(asiento.date, date(2026, 11, 6))
         self.assertIn("no hay cotización cargada del 2026-11-05", self.csv("resultado")[0]["detalle"])
+
+    # --- Posible validación a mano ---
+
+    def _a_mano(self, venta_utc):
+        """Validado el mismo día que quedó en el asiento."""
+        asiento = self._corrido(venta_utc)
+        asiento.stock_move_id.picking_id.date_done = datetime.combine(asiento.date, datetime.min.time()).replace(hour=15)
+        self.env.flush_all()
+        return asiento
+
+    def test_posible_manual_queda_afuera_sin_lista(self):
+        comun_, a_mano = self._corrido(datetime(2026, 11, 3, 1, 0)), self._a_mano(datetime(2026, 11, 3, 1, 0))
+        self.correr("informe", tienda=self.warehouse.id)
+        self.assertRegex(self.texto, r"Tienda 3859 +dia +1 +0 +100\.00 +1 +100\.00 +0")
+        self.assertIn(f"id {a_mano.id}, ", self.texto)
+        (fila,) = [f for f in comun.filas_sql(self.env, comun.leer_sql("asientos_corridos_conteo.sql"))
+                   if f["tienda_id"] == self.warehouse.id]
+        self.assertEqual((fila["asientos"], fila["a_corregir"], fila["afuera_posible_manual"]), (2, 1, 1))
+        self.assertEqual((float(fila["importe_a_corregir"]), float(fila["importe_afuera"])), (100, 100))
+        self.assertEqual(self._commit("dia", 1), {"afuera": 1, "guardada": 1})
+        self.assertIn("1 quedaron afuera por posible validación a mano", self.texto)
+        self.assertNotIn("ATENCIÓN", self.texto)
+        self.assertEqual((comun_.date, a_mano.date), (date(2026, 11, 2), date(2026, 11, 3)))
+
+    def test_las_recepciones_corridas_se_cuentan_y_no_se_corrigen(self):
+        entrega, recepcion = self._venta([(self.product, 1), (self.otro, -2)], datetime(2026, 11, 3, 1, 0))
+        (entrega | recepcion)._franquicia_validar_entrega(fecha_contable=date(2026, 11, 3))
+        self.env.flush_all()
+        self.correr("informe", tienda=self.warehouse.id)
+        self.assertIn("Recepciones de cliente con el asiento corrido: 1. No se corrigen", self.texto)
+        self.assertRegex(self.texto, r"Tienda 3859 +1 +200\.00\n")
+        filas = {f["corrida"]: f for f in comun.filas_sql(self.env, comun.leer_sql("asientos_corridos_conteo.sql"))
+                 if f["tienda_id"] == self.warehouse.id}
+        self.assertEqual({c: (f["asientos"], f["a_corregir"]) for c, f in filas.items()}, {"dia": (1, 1), "recepciones": (1, 0)})
+        self.assertEqual(self._commit("dia", 1), {"guardada": 1})
+        self.assertEqual(recepcion.move_ids.account_move_ids.date, date(2026, 11, 3))
+
+    def test_posible_manual_se_incluye_por_lista_y_vuelve_sin_ella(self):
+        self._corrido(datetime(2026, 11, 3, 1, 0))
+        uno, dos = self._a_mano(datetime(2026, 11, 3, 1, 0)), self._a_mano(datetime(2026, 11, 3, 2, 0))
+        with self.assertRaisesRegex(comun.Freno, "asientos a corregir: hay 2 y se esperaban 1"):
+            self._commit("dia", 1, incluir=uno.id)
+        self.assertEqual(self._commit("dia", 2, incluir=uno.id), {"afuera": 1, "guardada": 2})
+        self.assertIn(f"Incluidos por lista: 1 ({uno.id})", self.texto)
+        self.assertEqual((uno.date, dos.date), (date(2026, 11, 2), date(2026, 11, 3)))
+        filas = {(f["asiento_id"], f["resultado"]): f["incluido_por_lista"] for f in self.csv("resultado")}
+        self.assertEqual((filas[str(uno.id), "guardada"], filas[str(dos.id), "afuera"]), ("si", ""))
+        self.assertEqual({f["asiento_id"]: f["incluido_por_lista"] for f in self.csv("antes")}[str(uno.id)], "si")
+        ruta = self.ruta
+        with self.assertRaisesRegex(comun.Freno, "no lleva FEC_INCLUIR"):
+            self._commit("dia", 2, volver=ruta, incluir=uno.id)
+        self.assertEqual(self._commit("dia", 2, volver=ruta), {"guardada": 2})
+        self.assertEqual((uno.date, dos.date), (date(2026, 11, 3), date(2026, 11, 3)))
+
+    def test_la_lista_frena_si_algun_id_no_corresponde(self):
+        bueno, corriente = self._a_mano(datetime(2026, 11, 3, 1, 0)), self._corrido(datetime(2026, 11, 3, 1, 0))
+        del_mes = self._a_mano(datetime(2026, 11, 1, 1, 0))
+        sano = self._corrido(datetime(2026, 11, 3, 1, 0), bien=True)
+        propia = self.warehouse
+        self.warehouse = self.env["stock.warehouse"].create({"name": "Otra 3859", "code": "O3859", "company_id": self.company.id})
+        ajeno = self._a_mano(datetime(2026, 11, 3, 1, 0))
+        self.warehouse = propia
+        for lista, motivo in (
+            (f"{bueno.id},{sano.id}", f"{sano.id} no es un asiento corrido"),
+            (f"{bueno.id},{corriente.id}", f"{corriente.id} no están marcados"),
+            (f"{bueno.id},{ajeno.id}", f"{ajeno.id} es de Otra 3859"),
+            (f"{del_mes.id}", f"{del_mes.id} es de Tienda 3859, corrida mes, y no de Tienda 3859, corrida dia"),
+            (f"{bueno.id},{bueno.id}", f"repetidos: {bueno.id}"),
+            (f"{bueno.id},todos", "«todos» no es un id"),
+            (f"{bueno.id},", "«» no es un id"),
+        ):
+            with self.subTest(lista=lista), self.assertRaisesRegex(comun.Freno, motivo):
+                self._commit("dia", 2, incluir=lista)
+        self.frena("exige FEC_TIENDA y FEC_CORRIDA", "informe", incluir=bueno.id)
+        self.assertEqual((bueno | corriente).mapped("date"), [date(2026, 11, 3)] * 2)
 
     # --- Las dos corridas ---
 
@@ -173,9 +250,9 @@ class TestScriptFechas(ComunScripts):
         """El CSV dice lo mismo que la base, y la vuelta atrás mira la base."""
         casos = (
             ((None, KeyboardInterrupt()), True, date(2026, 11, 2), "guardada", {"guardada": 1}),
-            ((KeyboardInterrupt(), None), True, date(2026, 11, 3), "deshecha", {"salteada": 1}),
+            ((KeyboardInterrupt(), None), True, date(2026, 11, 3), "deshecha", {}),
             ((None, psycopg2.OperationalError("se cayó")), False, date(2026, 11, 2), "sin confirmar", {"guardada": 1}),
-            ((psycopg2.OperationalError("se cayó"), None), False, date(2026, 11, 3), "sin confirmar", {"salteada": 1}),
+            ((psycopg2.OperationalError("se cayó"), None), False, date(2026, 11, 3), "sin confirmar", {"no se toca": 1}),
         )
         for corte, contesta, queda, anotado, vuelta in casos:
             with self.subTest(corte=corte, contesta=contesta):
@@ -186,8 +263,119 @@ class TestScriptFechas(ComunScripts):
                 self.assertEqual(asiento.date, queda)
                 self.assertEqual([f["resultado"] for f in self.csv("resultado")], ["por guardar", anotado])
                 self.csv("antes")
-                self.assertEqual(self._commit("dia", 1, volver=self.ruta), vuelta)
+                self.assertEqual(self._commit("dia", vuelta.get("guardada", 0), volver=self.ruta), vuelta)
                 asiento.date = date(2026, 11, 2)  # fuera del próximo caso
+
+    def test_la_vuelta_no_toca_lo_que_guardo_otra_corrida(self):
+        """La primera muere antes de guardar; la segunda guarda los mismos. Volver la primera no hace nada."""
+        for corrida, cuando in (("dia", datetime(2026, 11, 3, 1, 0)), ("mes", datetime(2026, 11, 1, 1, 0))):
+            with self.subTest(corrida=corrida):
+                asiento = self._corrido(cuando)
+                with patch.object(TransaccionTest, "al_guardar", (psycopg2.OperationalError("se cayó"), None)), \
+                        patch.object(TransaccionTest, "contesta", False), self.assertRaisesRegex(comun.Freno, ""):
+                    self._commit(corrida, 1)
+                self.csv("resultado")
+                primera = self.ruta
+                self.assertEqual(self._commit(corrida, 1), {"guardada": 1})
+                queda = asiento.date, asiento.name
+                self.assertEqual(self._commit(corrida, 0, volver=primera), {"no se toca": 1})
+                self.assertIn("no lo guardó esa corrida: se cortó antes", self.texto)
+                self.assertEqual((asiento.date, asiento.name), queda)
+                # Si la base ya no recuerda la transacción, tampoco: se lista.
+                with patch.object(TransaccionTest, "contesta", False):
+                    self.assertEqual(self._commit(corrida, 0, volver=primera), {"no se toca": 1})
+                self.assertIn("la base ya no recuerda esa transacción", self.texto)
+                self.assertEqual((asiento.date, asiento.name), queda)
+
+    def test_la_vuelta_exige_los_dos_archivos(self):
+        self._corrido(datetime(2026, 11, 3, 1, 0))
+        self._commit("dia", 1)
+        self.csv("antes")
+        antes = self.ruta
+        self.csv("resultado")
+        os.rename(self.ruta, self.ruta + ".x")
+        with self.assertRaisesRegex(comun.Freno, "falta .*_resultado.csv"):
+            self._commit("dia", 1, volver=antes)
+
+    def test_corte_entre_la_confirmacion_y_la_cuenta(self):
+        uno, dos = self._corrido(datetime(2026, 11, 3, 1, 0)), self._corrido(datetime(2026, 11, 3, 2, 0))
+        original = comun.Registro._confirmar
+
+        def confirmar(registro, *args):
+            original(registro, *args)
+            raise KeyboardInterrupt()
+
+        with patch.object(comun.Registro, "_confirmar", confirmar), self.assertRaisesRegex(comun.Freno, "teclado"):
+            self._commit("dia", 2, tanda=1)
+        self.assertEqual((uno.date, dos.date), (date(2026, 11, 2), date(2026, 11, 3)))
+        self.assertEqual([(f["asiento_id"], f["resultado"]) for f in self.csv("resultado")], [
+            (str(uno.id), "por guardar"), (str(uno.id), "guardada"), (str(dos.id), "no alcanzada")])
+        self.assertEqual(self._commit("dia", 1, volver=self.ruta), {"guardada": 1})
+
+    # --- El total del diario ---
+
+    def _en_el_medio(self, accion):
+        """Hace algo entre la primera tanda y la segunda."""
+        original, veces = script.Corrida.intentar, []
+
+        def intentar(*args):
+            veces.append(1)
+            if len(veces) == 2:
+                accion()
+            return original(*args)
+
+        return patch.object(script.Corrida, "intentar", intentar)
+
+    def test_un_asiento_agregado_en_la_tanda_la_deshace(self):
+        asiento, original = self._corrido(datetime(2026, 11, 3, 1, 0)), script.escribir_fechas
+
+        def escribir(env, asientos, corrida):
+            original(env, asientos, corrida)
+            env["account.move"].create({"journal_id": asiento.journal_id.id, "date": date(2026, 11, 2)})
+
+        with patch.object(script, "escribir_fechas", escribir):
+            self.assertEqual(self._commit("dia", 1), {"deshecha": 1})
+        self.assertIn("se agregaron o borraron asientos", self.csv("resultado")[0]["detalle"])
+        self.assertEqual(asiento.date, date(2026, 11, 3))
+
+    def test_total_final_con_otra_sesion_registrando(self):
+        for corrida, cuando in (("dia", datetime(2026, 11, 3, 1, 0)), ("mes", datetime(2026, 11, 1, 1, 0))):
+            with self.subTest(corrida=corrida):
+                self._corrido(cuando)
+                self._corrido(cuando)
+                with self._en_el_medio(lambda: self._corrido(datetime(2026, 11, 2, 18, 0))):
+                    self.assertEqual(self._commit(corrida, 2, tanda=1), {"guardada": 2})
+                self.assertIn("El total del diario es el mismo", self.texto)
+
+    def test_total_final_no_cuenta_una_venta_que_estaba_en_curso(self):
+        """Su asiento tiene un id reservado antes de empezar y se ve recién después."""
+        self.env.cr.execute("SELECT nextval('account_move_id_seq')")
+        reservado = self.env.cr.fetchone()[0]
+        self._corrido(datetime(2026, 11, 3, 1, 0))
+        self._corrido(datetime(2026, 11, 3, 1, 0))
+
+        def guarda_la_otra():
+            asiento = self._corrido(datetime(2026, 11, 2, 18, 0))
+            self.env.flush_all()
+            self.env.cr.execute("""
+                INSERT INTO account_move
+                SELECT (jsonb_populate_record(m, jsonb_build_object('id', %s, 'name', m.name || '-3859'))).*
+                FROM account_move m WHERE id = %s""", [reservado, asiento.id])
+            self.env.cr.execute("UPDATE account_move_line SET move_id = %s WHERE move_id = %s", [reservado, asiento.id])
+            self.env.invalidate_all()
+
+        with self._en_el_medio(guarda_la_otra):
+            self.assertEqual(self._commit("dia", 2, tanda=1), {"guardada": 2})
+        self.assertIn("El total del diario es el mismo", self.texto)
+
+    def test_total_final_avisa_si_otro_cambia_uno_viejo(self):
+        viejo = self._corrido(datetime(2026, 11, 2, 18, 0))
+        self._corrido(datetime(2026, 11, 3, 1, 0))
+        self._corrido(datetime(2026, 11, 3, 1, 0))
+        with self._en_el_medio(lambda: viejo.button_draft()), \
+                self.assertRaisesRegex(comun.Freno, "no da.*mirarlo antes de seguir.*2026-11: debe -100.00, haber -100.00, líneas -2"):
+            self._commit("dia", 2, tanda=1)
+        self.assertEqual([f["resultado"] for f in self.csv("resultado")].count("guardada"), 2)
 
     # --- Frenos ---
 
@@ -242,6 +430,33 @@ class TestScriptFechas(ComunScripts):
                 self.assertEqual(self._commit(corrida, 2, volver=ruta), {"guardada": 2})
                 self.assertEqual(self._foto(asientos), antes)
                 self.assertEqual(self._commit(corrida, 2, volver=ruta), {"salteada": 2})
+
+    def _numero_encadenado(self):
+        """Uno pasa de noviembre a octubre y libera su número; otro, de diciembre a noviembre, lo toma."""
+        primero = self._corrido(datetime(2026, 11, 1, 1, 0))
+        segundo = self._corrido(datetime(2026, 12, 1, 1, 0), self.otro)
+        originales = primero.name, segundo.name
+        self._commit("mes", 2)
+        self.assertEqual(segundo.name, originales[0], "el segundo tiene que haber tomado el número liberado")
+        self.csv("antes")
+        return primero, segundo, originales, self.ruta
+
+    def test_volver_devuelve_un_numero_que_tomo_otro_de_la_misma_corrida(self):
+        for tanda in (100, 1):
+            with self.subTest(tanda=tanda):
+                primero, segundo, originales, ruta = self._numero_encadenado()
+                self.assertEqual(self._commit("mes", 2, volver=ruta, tanda=tanda), {"guardada": 2})
+                self.assertEqual((primero.name, segundo.name), originales)
+                self.assertEqual((primero.date, segundo.date), (date(2026, 11, 1), date(2026, 12, 1)))
+                (primero | segundo).write({"state": "draft"})  # fuera del próximo caso
+
+    def test_volver_encadenado_cortado_en_el_medio_y_retomado(self):
+        primero, segundo, originales, ruta = self._numero_encadenado()
+        horas = iter([a_las(23, 19)()] * 2)
+        cuenta = self._commit("mes", 2, volver=ruta, tanda=1, ahora=lambda: next(horas, a_las(23, 20)()))
+        self.assertEqual(cuenta, {"guardada": 1, "no alcanzada": 1})
+        self.assertEqual(self._commit("mes", 2, volver=ruta), {"guardada": 1, "salteada": 1})
+        self.assertEqual((primero.name, segundo.name), originales)
 
     def test_volver_no_pisa_un_numero_ya_tomado(self):
         asiento = self._corrido(datetime(2026, 11, 1, 1, 0))
