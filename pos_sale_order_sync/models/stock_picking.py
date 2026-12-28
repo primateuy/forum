@@ -106,13 +106,28 @@ class StockPicking(models.Model):
             viejo=actual.display_name, compania=actual.company_id.name, nuevo=nuevo.display_name or "-",
         ))
 
+    def _franquicia_es_automatica(self):
+        """Entrega al cliente, o recepción de lo que el cliente devuelve o cambia.
+
+        Una recepción que no viene del cliente (del depósito, de un proveedor) la confirma la
+        tienda: no se valida sola. Mismo criterio que ``_franquicia_dominio_pendientes``.
+        """
+        self.ensure_one()
+        return self.picking_type_code == "outgoing" or (
+            self.picking_type_code == "incoming" and self.location_id.usage == "customer"
+        )
+
     @api.model
     def _franquicia_dominio_pendientes(self):
-        """Entregas de pedidos de venta creados desde el POS de una franquicia, sin terminar."""
+        """Entregas y recepciones del cliente, sin terminar, de ventas del POS de una franquicia.
+
+        Mismo criterio que ``_franquicia_es_automatica``.
+        """
         return [
             ("sale_id.pos_franquicia_order_ids", "!=", False),
-            ("picking_type_code", "=", "outgoing"),
             ("state", "in", list(ESTADOS_PENDIENTES)),
+            "|", ("picking_type_code", "=", "outgoing"),
+            "&", ("picking_type_code", "=", "incoming"), ("location_id.usage", "=", "customer"),
         ]
 
     def _franquicia_fecha_contable(self):
@@ -124,11 +139,12 @@ class StockPicking(models.Model):
         return fields.Date.context_today(self.with_context(tz=TZ_FECHA_CONTABLE), timestamp=momento)
 
     @api.model
-    def _cron_validar_entregas_franquicia(self, limite=500, segundos=600, commit=True):
-        """Reintenta las entregas de franquicia que quedaron sin validar.
+    def _cron_validar_entregas_franquicia(self, limite=500, segundos=480, commit=True):
+        """Reintenta las entregas y recepciones de cliente de franquicia que quedaron sin validar.
 
         Cada entrega se valida con la fecha de su pedido de venta, en hora de Uruguay. Con ``commit`` se confirma una
         por una para no perder lo hecho si el proceso se corta; en los tests va en False.
+        ``segundos`` queda por debajo de los 600 s a los que producción corta los procesos.
         """
         inicio = time.monotonic()
         pickings = self.search(self._franquicia_dominio_pendientes(), order="id", limit=limite)

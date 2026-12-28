@@ -1,7 +1,10 @@
 from datetime import date, datetime
 from unittest.mock import patch
 
+from freezegun import freeze_time
+
 from odoo.tests import TransactionCase, tagged
+from odoo.tools import mute_logger
 
 from odoo.addons.stock.models.stock_picking import Picking
 
@@ -160,3 +163,164 @@ class TestValidarEntregasFranquicia(TransactionCase):
                 self.assertRaises(Corte):
             orden.create_sale_order_from_pos()
         self.assertTrue(contextos[0].get("reorden_diferir_siempre"))
+
+    # --- Recepciones por cambio o devolución (ticket 3859) ---
+
+    def _pedido_lineas(self, lineas):
+        """Pedido confirmado como el que arma el POS: ``lineas`` = [(producto, cantidad)]."""
+        salida = self.warehouse.out_type_id
+        if not salida.return_picking_type_id:
+            salida.return_picking_type_id = self.warehouse.in_type_id
+        order = self.env["sale.order"].create({
+            "partner_id": self.partner.id,
+            "company_id": self.company.id,
+            "warehouse_id": self.warehouse.id,
+            "order_line": [
+                (0, 0, {"product_id": producto.id, "product_uom_qty": cantidad, "price_unit": 100.0})
+                for producto, cantidad in lineas
+            ],
+        })
+        order.action_confirm()
+        return order
+
+    def _cambio(self):
+        """El cliente se lleva 2 de un producto y devuelve 1 de otro."""
+        devuelto = self.env["product.product"].create({
+            "name": "Producto devuelto",
+            "detailed_type": "product",
+            "categ_id": self.categ.id,
+            "standard_price": 10.0,
+        })
+        order = self._pedido_lineas([(self.product, 2), (devuelto, -1)])
+        entrega = order.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")
+        recepcion = order.picking_ids.filtered(lambda p: p.picking_type_code == "incoming")
+        self.assertEqual((len(entrega), len(recepcion)), (1, 1))
+        self.assertEqual(recepcion.location_id.usage, "customer")
+        return order, entrega, recepcion, devuelto
+
+    def _en_stock(self, producto):
+        return producto.with_context(location=self.stock.id).qty_available
+
+    def _fechas_asientos(self, picking):
+        asientos = picking.move_ids.stock_valuation_layer_ids.account_move_id
+        self.assertTrue(asientos, "la categoría es tiempo real: tiene que haber asiento")
+        return set(asientos.mapped("date"))
+
+    def _ticket(self, order):
+        """Ticket del POS vinculado al pedido, como lo deja ``create_sale_order_from_pos``."""
+        config = self.env["pos.config"].create({"name": "Test franquicia 3859"})
+        session = self.env["pos.session"].create({"config_id": config.id, "user_id": self.env.uid})
+        return self.env["pos.order"].create({
+            "session_id": session.id,
+            "company_id": self.company.id,
+            "pricelist_id": config.pricelist_id.id,
+            "amount_tax": 0, "amount_total": 0, "amount_paid": 0, "amount_return": 0,
+            "sale_order_id": order.id,
+        })
+
+    def test_cambio_valida_entrega_y_recepcion(self):
+        self._stock(5)
+        order, entrega, recepcion, devuelto = self._cambio()
+        order.auto_validate_pickings()
+        self.assertEqual((entrega.state, recepcion.state), ("done", "done"))
+        self.assertEqual(self._en_stock(self.product), 3)
+        self.assertEqual(self._en_stock(devuelto), 1)
+        self.assertEqual(order.order_line.mapped("qty_delivered"), [2, -1])
+
+    def test_devolucion_sola_valida_la_recepcion(self):
+        order = self._pedido_lineas([(self.product, -1)])
+        recepcion = order.picking_ids
+        self.assertEqual(recepcion.picking_type_code, "incoming")
+        order.auto_validate_pickings()
+        self.assertEqual(recepcion.state, "done")
+        self.assertEqual(self._en_stock(self.product), 1)
+
+    def test_cron_recepcion_nocturna_en_el_dia_de_la_venta(self):
+        """El cron toma la recepción pendiente con el dominio real, y la fecha es la de Uruguay."""
+        order = self._pedido_lineas([(self.product, -1)])
+        self._ticket(order)
+        order.date_order = datetime(2026, 12, 22, 1, 0)  # 22:00 del 21 en Uruguay
+        recepcion = order.picking_ids
+        cron = self.env["stock.picking"].with_context(tz="UTC")
+        dominio = cron._franquicia_dominio_pendientes() + [("sale_id", "=", order.id)]
+        with patch.object(type(cron), "_franquicia_dominio_pendientes", lambda self_: dominio):
+            self.assertEqual(cron._cron_validar_entregas_franquicia(commit=False), (1, 0))
+            self.assertEqual(cron._cron_validar_entregas_franquicia(commit=False), (0, 0))
+        self.assertEqual(recepcion.state, "done")
+        self.assertEqual(self._fechas_asientos(recepcion), {date(2026, 12, 21)})
+
+    def test_recepcion_del_deposito_no_se_valida_sola(self):
+        """Ni el cron ni la venta tocan una recepción que no viene del cliente."""
+        order, entrega, recepcion, _devuelto = self._cambio()
+        self._ticket(order)
+        deposito = self.env["stock.picking"].create({
+            "picking_type_id": self.warehouse.in_type_id.id,
+            "location_id": self.env.ref("stock.stock_location_suppliers").id,
+            "location_dest_id": self.stock.id,
+            "group_id": order.procurement_group_id.id,
+            "move_ids": [(0, 0, {
+                "name": "Del depósito",
+                "product_id": self.product.id,
+                "product_uom_qty": 4,
+                "location_id": self.env.ref("stock.stock_location_suppliers").id,
+                "location_dest_id": self.stock.id,
+                "group_id": order.procurement_group_id.id,
+            })],
+        })
+        deposito.action_confirm()
+        self.assertEqual((deposito.sale_id, deposito.state), (order, "assigned"))
+        self.assertIn(deposito, order.picking_ids)
+        Picking_ = self.env["stock.picking"]
+        pendientes = Picking_.search(
+            Picking_._franquicia_dominio_pendientes() + [("sale_id", "=", order.id)]
+        )
+        self.assertEqual(pendientes, entrega | recepcion)
+        order.auto_validate_pickings()
+        self.assertEqual((entrega.state, recepcion.state), ("done", "done"))
+        self.assertEqual(deposito.state, "assigned")
+
+    def test_venta_nocturna_fecha_de_uruguay_sin_importar_el_usuario(self):
+        """Al vender a las 22:00, entrega y recepción van a ese día aunque el usuario esté en UTC."""
+        with freeze_time("2026-12-22 01:00:00"):
+            order, entrega, recepcion, _devuelto = self._cambio()
+            order.with_context(tz="UTC").auto_validate_pickings()
+        self.assertEqual(self._fechas_asientos(entrega), {date(2026, 12, 21)})
+        self.assertEqual(self._fechas_asientos(recepcion), {date(2026, 12, 21)})
+
+    def _probar_choque(self, choca):
+        """Una operación choca en la base (transacción abortada de verdad); la otra queda hecha."""
+        order, entrega, recepcion, _devuelto = self._cambio()
+        con_choque, sana = (entrega, recepcion) if choca == "entrega" else (recepcion, entrega)
+        original = Picking.button_validate
+
+        def validar(pickings):
+            if con_choque in pickings:
+                pickings.env.cr.execute("SELECT 1/0")
+            return original(pickings)
+
+        with patch.object(Picking, "button_validate", validar), \
+                mute_logger("odoo.sql_db", "odoo.addons.pos_sale_order_sync.models.stock_picking"):
+            order.auto_validate_pickings()  # no corta el cobro
+        self.assertEqual(sana.state, "done")
+        self.assertIn(con_choque.state, ("assigned", "confirmed"))
+        self.assertIn("No se pudo validar automáticamente", con_choque.message_ids[:1].body)
+        order.auto_validate_pickings()  # reintento: toma sólo la que faltaba
+        self.assertEqual(con_choque.state, "done")
+        self.assertEqual(len(sana.move_ids.stock_valuation_layer_ids), 1)
+
+    def test_choque_en_la_recepcion_no_afecta_la_entrega(self):
+        self._probar_choque("recepcion")
+
+    def test_choque_en_la_entrega_no_afecta_la_recepcion(self):
+        self._probar_choque("entrega")
+
+    def test_recepcion_sin_cfe_ni_correo_y_una_sola_vez(self):
+        order = self._pedido_lineas([(self.product, -1)])
+        recepcion = order.picking_ids
+        correos = self.env["mail.mail"].search_count([])
+        order.auto_validate_pickings()
+        order.auto_validate_pickings()
+        self.assertEqual(self._en_stock(self.product), 1)
+        self.assertEqual(len(recepcion.move_ids.stock_valuation_layer_ids), 1)
+        self.assertFalse(recepcion.cfe_emitido)
+        self.assertEqual(self.env["mail.mail"].search_count([]), correos)

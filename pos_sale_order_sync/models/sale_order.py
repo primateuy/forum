@@ -18,7 +18,11 @@ class SaleOrder(models.Model):
     )
 
     def auto_validate_pickings(self):
-        """Valida las entregas del pedido creado desde el POS de una franquicia.
+        """Valida las operaciones del pedido creado desde el POS de una franquicia.
+
+        Son la entrega y, si el ticket trae líneas negativas (cambio o devolución), la recepción de
+        lo que el cliente devuelve (ticket 3859). El asiento va con la fecha de la venta en hora de
+        Uruguay, sin depender de la zona horaria del usuario que cobra.
 
         Antes se llamaba a ``button_validate`` y se descartaba lo que devolvía: si devolvía un
         asistente (el de SMS, o el de entrega parcial) la entrega quedaba en «Listo» sin aviso.
@@ -27,6 +31,7 @@ class SaleOrder(models.Model):
         """
         for order in self:
             pickings = order.picking_ids.filtered(
-                lambda p: p.state in ESTADOS_PENDIENTES and p.picking_type_code == "outgoing"
+                lambda p: p.state in ESTADOS_PENDIENTES and p._franquicia_es_automatica()
             )
-            pickings._franquicia_validar_entrega()
+            for picking in pickings:
+                picking._franquicia_validar_entrega(fecha_contable=picking._franquicia_fecha_contable())

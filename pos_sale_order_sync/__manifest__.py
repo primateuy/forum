@@ -1,6 +1,6 @@
 {
     "name": "POS Sale Order Sync",
-    "version": "17.0.0.3",
+    "version": "17.0.0.4",
     "category": "Point of Sale",
     "author": "PrimateUY",
     "summary": "Create Sale Orders from POS Orders",
