@@ -230,10 +230,10 @@ class TestScriptAcumuladas(ComunScripts):
     def test_la_vuelta_no_devuelve_lo_que_no_guardo_esa_corrida(self):
         _p, segunda, anotado = self._cortar(antes=psycopg2.OperationalError("se cayó"), contesta=False)
         self.assertEqual((segunda.state, anotado[-1]), ("assigned", "sin confirmar"))
-        ruta = self.ruta
-        otro = self.product.sudo()
-        self._venta([(otro, -1)], DIA)[1]._franquicia_validar_entrega()  # toma el número que iba a usar
-        segunda._franquicia_validar_entrega()  # después la valida otro
+        ruta, numero = self.ruta, self.csv("commit_resultado")[-1]["asiento"]
+        # Después la valida otro, y Odoo le da el mismo número de asiento que se había deshecho.
+        segunda._franquicia_validar_entrega(fecha_contable=DIA.date())
+        self.assertEqual(segunda.move_ids.account_move_ids.name, numero)
         self.assertEqual(self._commit(0, 2, volver=ruta), {"guardada": 1, "salteada": 1})
         self.assertFalse(segunda.move_ids.returned_move_ids)
 

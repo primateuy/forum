@@ -24,7 +24,8 @@ WITH ventas AS (
   JOIN account_move am ON am.id = svl.account_move_id AND am.date = v.dia_utc AND am.state = 'posted'
   WHERE v.dia_utc <> v.dia_uy
 )
-SELECT c.*,
+SELECT c.asiento_id, c.asiento, c.estado, c.empresa_id, c.diario_id, c.fecha_actual, c.fecha_correcta, c.importe,
+       c.con_hash, c.operacion_id, c.operacion, c.venta, c.tienda_id, c.tienda, c.posible_manual,
        CASE
          WHEN date_trunc('month', c.fecha_actual) = date_trunc('month', c.fecha_correcta) THEN 'dia'
          WHEN date_trunc('year', c.fecha_actual) = date_trunc('year', c.fecha_correcta) THEN 'mes'

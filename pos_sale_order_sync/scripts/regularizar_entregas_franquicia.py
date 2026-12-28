@@ -55,7 +55,7 @@ COLUMNAS_PREVIO = [
 ]
 COLUMNAS_RESULTADO = [
     "tipo", "operacion_id", "operacion", "tienda", "tienda_id", "venta", "fecha_asiento", "estado_antes",
-    "movimiento_id", "producto_id", "codigo", "cantidad", "resultado", "asiento", "correccion_estimada",
+    "movimiento_id", "producto_id", "codigo", "cantidad", "resultado", "asiento", "capas", "correccion_estimada",
     "correccion_real", "correccion_asientos", "correccion_empresa", "correccion_fecha",
     "punto_emision_cambio", "segundos", "transaccion", "detalle",
 ]
@@ -446,6 +446,7 @@ def validar_y_controlar(env, picking, fecha, tx, externos):
         extra = correcciones.account_move_id | gastos.filtered(lambda a: producto in a.line_ids.product_id)
         productos[producto.id] = {
             "asiento": " ".join((propias - correcciones).account_move_id.mapped("name")),
+            "capas": " ".join(str(i) for i in sorted((propias - correcciones).ids)),
             "correccion_real": round(sum(correcciones.mapped("value")), 2) if correcciones else None,
             "correccion_asientos": " ".join(f"{a.name}={a.amount_total:.2f}" for a in extra.sorted("id")),
             "correccion_empresa": ", ".join(extra.company_id.mapped("name")),
@@ -521,10 +522,11 @@ def devolver_operacion(env, vuelta, tx, externos):
         raise Salteada("sus productos o cantidades no son los del CSV")
     if vuelta.dudosa:
         # Está hecha, pero ¿por esa corrida? Si no quedó, la pudo validar después el cron u otra persona.
-        for f in vuelta.lineas:
-            asientos = env["stock.move"].sudo().browse(f["movimiento_id"]).account_move_ids.mapped("name")
-            if not set(f["asiento"].split()) <= set(asientos):
-                raise Salteada("quedó sin confirmar y sus asientos no son los del CSV: no la guardó esa corrida")
+        # El número de asiento no sirve: si la corrida se deshizo, la siguiente toma el mismo. El id de la
+        # capa de valuación no se repite nunca.
+        anotadas = {i for f in vuelta.lineas for i in f["capas"].split()}
+        if not anotadas or not anotadas <= {str(i) for i in picking.move_ids.stock_valuation_layer_ids.ids}:
+            raise Salteada("quedó sin confirmar y su valuación no es la del CSV: no la guardó esa corrida")
     asistente = env["stock.return.picking"].sudo().with_company(picking.company_id).with_context(
         active_id=picking.id, active_ids=picking.ids, active_model="stock.picking").create({"picking_id": picking.id})
     nueva = env["stock.picking"].sudo().browse(asistente._create_returns()[0])

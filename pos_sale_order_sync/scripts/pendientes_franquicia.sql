@@ -17,7 +17,7 @@ WITH tiendas AS (
   LEFT JOIN sale_order so ON so.id = sp.sale_id
   WHERE sp.state IN ('draft', 'waiting', 'confirmed', 'assigned')
 ), clasificadas AS (
-  SELECT p.*,
+  SELECT p.id, p.code, p.tienda, p.tienda_id, p.date_order,
          CASE
            WHEN p.code = 'incoming' AND p.desde <> 'customer' THEN 'afuera: no viene del cliente (depósito o proveedor)'
            WHEN p.sale_id IS NULL THEN 'afuera: sin pedido de venta'
