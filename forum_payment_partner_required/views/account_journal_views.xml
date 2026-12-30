@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_account_journal_form" model="ir.ui.view">
+        <field name="name">account.journal.form.forum.payment.partner.required</field>
+        <field name="model">account.journal</field>
+        <field name="inherit_id" ref="account.view_account_journal_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='payment_sequence']" position="after">
+                <field name="forum_allow_payment_without_partner"
+                       invisible="type not in ('bank', 'cash')"
+                       groups="account.group_account_manager"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>
